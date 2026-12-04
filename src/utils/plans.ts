@@ -1492,9 +1492,18 @@ export function resolveRestaurantPlan(
   const filtered = rawList.filter((p) => p.id !== 'free');
   const list = filtered.length > 0 ? filtered : DEFAULT_PLANS_V2;
 
-  // Demo restaurant always gets VIP unless explicitly overridden
-  if (rest?.id === 'demo' && !rest?.planId) {
-    const vipPlan = list.find((p) => p.id === 'vip' || p.id === 'gold_vip') || list[list.length - 1];
+  // Demo restaurant & demo importer menus always get VIP unless explicitly overridden
+  if (
+    (rest?.id === 'demo' && !rest?.planId) ||
+    ((rest?.isDemoMenu === true || String(rest?.id || '').startsWith('demo_')) &&
+      (!rest?.planId || rest?.p === 'منيو تجريبي (دعم المنصة)'))
+  ) {
+    const vipPlan =
+      list.find((p) => {
+        const pid = String(p.id || '').toLowerCase();
+        const pn = String(p.n || '').toLowerCase();
+        return pid === 'vip' || pid === 'gold_vip' || pn.includes('الشاملة') || pn.includes('vip');
+      }) || list[list.length - 1];
     return buildResolvedFromPlan(vipPlan, list.indexOf(vipPlan), list.length);
   }
 

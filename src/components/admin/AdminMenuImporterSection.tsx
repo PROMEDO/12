@@ -101,14 +101,14 @@ interface DemoOptionToggleState {
 }
 
 const DEFAULT_DEMO_OPTIONS: DemoOptionToggleState = {
-  randomItemDiscount: false,
-  dineInDiscount: false,
-  welcomePopup: false,
-  happyHour: false,
-  announcementBar: false,
-  countdownTimer: false,
-  loyaltyAndReviews: false,
-  workingHoursAndZones: false,
+  randomItemDiscount: true,
+  dineInDiscount: true,
+  welcomePopup: true,
+  happyHour: true,
+  announcementBar: true,
+  countdownTimer: true,
+  loyaltyAndReviews: true,
+  workingHoursAndZones: true,
   autoFillImages: true,
 };
 
@@ -737,6 +737,8 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
         projectName: snapshotNameHint || (draft.restaurantName || '').trim() || 'منيو تجريبي',
         ownerName: 'منيو تجريبي - دعم المنصة',
         projectType: draft.projectType || 'restaurant',
+        planId: 'vip',
+        planName: 'باقة الاعمال الشاملة',
         durationDays: 14,
         isPaid: true,
         currency: (draft.currency || '').trim() || 'د.ع',

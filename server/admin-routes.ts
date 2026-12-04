@@ -3136,14 +3136,26 @@ export function createAdminRouter(): Router {
             : '#059669';
 
           const plansList = plansRes.items[0]?.list || [];
-          const matchedPlan =
-            plansList.find(
-              (pl) => (planId && pl.id === planId) || (requestedPlanName && pl.n === requestedPlanName)
-            ) || plansList[0];
+          const vipPlan =
+            plansList.find((pl) => {
+              const pid = String(pl.id || '').toLowerCase();
+              const pn = String(pl.n || '').toLowerCase();
+              return pid === 'vip' || pid === 'gold_vip' || pn.includes('الشاملة') || pn.includes('vip');
+            }) || plansList[plansList.length - 1];
 
-          const resolvedPlanId = isDemoMode ? matchedPlan?.id || 'pro' : planId || matchedPlan?.id || 'starter';
+          const matchedPlan = isDemoMode
+            ? (planId || requestedPlanName
+                ? plansList.find(
+                    (pl) => (planId && pl.id === planId) || (requestedPlanName && pl.n === requestedPlanName)
+                  ) || vipPlan
+                : vipPlan)
+            : plansList.find(
+                (pl) => (planId && pl.id === planId) || (requestedPlanName && pl.n === requestedPlanName)
+              ) || plansList[0];
+
+          const resolvedPlanId = isDemoMode ? matchedPlan?.id || 'vip' : planId || matchedPlan?.id || 'starter';
           const resolvedPlanName = isDemoMode
-            ? 'منيو تجريبي (دعم المنصة)'
+            ? requestedPlanName || matchedPlan?.n || 'باقة الاعمال الشاملة'
             : requestedPlanName || matchedPlan?.n || 'الباقة الاقتصادية';
           const resolvedIsPaid = isDemoMode
             ? true
@@ -3189,7 +3201,15 @@ export function createAdminRouter(): Router {
           const actorLabel =
             req.authSession?.name || req.authSession?.phone || req.authSession?.email || 'مدير المنصة';
 
-          const demoAddons: Record<string, unknown> = {};
+          const demoAddons: Record<string, unknown> = isDemoMode
+            ? {
+                audioBell: {
+                  configured: true,
+                  enabled: true,
+                  tone: 'bell',
+                },
+              }
+            : {};
           const isLargeNominalCurrency =
             currency.includes('د.ع') || currency.includes('IQD') || currency.includes('ل.ل') || currency.includes('ل.س');
 
