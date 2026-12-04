@@ -41,6 +41,7 @@ import {
   extractMenuFromImagesWithGemini,
   extractMenuFromUrlWithGemini,
   MenuImporterError,
+  sortMenuCategoriesByImportance,
   type InputMenuImage,
 } from './menu-ai-importer.ts';
 import {
@@ -3027,7 +3028,11 @@ export function createAdminRouter(): Router {
         };
       }
 
-      const sanitizedCats = sanitizeImporterCategories(rawCategories);
+      const rawSorted = sanitizeImporterCategories(rawCategories);
+      const sanitizedCats =
+        mode === 'demo_support' || mode === 'create_new' || body.replaceExisting === true
+          ? sortMenuCategoriesByImportance(rawSorted)
+          : rawSorted;
 
       if (sanitizedCats.length === 0) {
         return {

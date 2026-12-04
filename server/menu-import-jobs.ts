@@ -12,6 +12,7 @@ import {
   extractMenuFromImagesWithGemini,
   extractMenuFromUrlWithGemini,
   MenuImporterError,
+  sortMenuCategoriesByImportance,
   type ExtractedMenuCategory,
   type ExtractedMenuResult,
   type NormalizedImageRegion,
@@ -537,7 +538,7 @@ async function runImportJobWorker(
           social: {},
         }),
         cuisineTags: Array.from(cuisineTagSet),
-        categories: mergedCategories,
+        categories: sortMenuCategoriesByImportance(mergedCategories),
       };
 
       updateJob(job, {

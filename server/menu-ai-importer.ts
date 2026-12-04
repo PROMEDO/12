@@ -195,6 +195,377 @@ function sanitizeSafeHttpUrl(raw: unknown, allowedSet?: Set<string>): string | u
   }
 }
 
+function normalizeArabicCategoryText(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/[ى]/g, 'ي')
+    .replace(/[ة]/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function includesAnyKeyword(text: string, keywords: string[]): boolean {
+  return keywords.some((kw) => {
+    const cleanKw = normalizeArabicCategoryText(kw);
+    if (!cleanKw) return false;
+    const escaped = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (/^[a-z0-9\s-]+$/i.test(cleanKw)) {
+      return new RegExp(`(?:^|[^a-z0-9])${escaped}s?(?:$|[^a-z0-9])`, 'i').test(text);
+    }
+    const exactShortArabic = cleanKw.length <= 3;
+    const prefix = `(?:^|[\\s/\\-_+&()،,])(?:و)?(?:ال)?${escaped}`;
+    const pattern = exactShortArabic ? `${prefix}(?:$|[\\s/\\-_+&()،,])` : prefix;
+    return new RegExp(pattern, 'i').test(text);
+  });
+}
+
+export function getMenuCategorySortRank(categoryName: string): number {
+  const text = normalizeArabicCategoryText(categoryName);
+  if (!text) return 50;
+
+  // 1. Drinks & Beverages — always at the very end (Rank 90)
+  if (
+    includesAnyKeyword(text, [
+      'مشروبات',
+      'المشروبات',
+      'عصائر',
+      'عصير',
+      'غازيه',
+      'قهوه',
+      'كوفي',
+      'شاي',
+      'ميلك شيك',
+      'سموذي',
+      'موهيتو',
+      'موكا',
+      'لاتيه',
+      'اسبريسو',
+      'كابتشينو',
+      'فرابتشينو',
+      'مياه',
+      'ماء',
+      'بيبسي',
+      'كولا',
+      'drink',
+      'beverage',
+      'juice',
+      'coffee',
+      'tea',
+      'milkshake',
+      'smoothie',
+      'mojito',
+      'soda',
+      'soft drink',
+      'mocktail',
+      'water',
+    ])
+  ) {
+    return 90;
+  }
+
+  // 2. Extras, Add-ons & Sauces — right before Drinks (Rank 80)
+  if (
+    includesAnyKeyword(text, [
+      'اضافات',
+      'الاضافات',
+      'اضافه',
+      'صوص',
+      'صوصات',
+      'الصوصات',
+      'صلصه',
+      'صلصات',
+      'تغميس',
+      'مخللات',
+      'خيارات اضافيه',
+      'extra',
+      'extras',
+      'add-on',
+      'addon',
+      'addons',
+      'sauce',
+      'sauces',
+      'dip',
+      'dips',
+      'topping',
+      'condiment',
+    ])
+  ) {
+    return 80;
+  }
+
+  // 3. Hot Appetizers, Fries & Finger Sides — before Extras (Rank 70)
+  const hasAppetizerWord = includesAnyKeyword(text, ['مقبلات', 'مقبل', 'مازه', 'مزات', 'appetizer', 'starter', 'mezze']);
+  const hasHotOrFryWord = includesAnyKeyword(text, [
+    'ساخن',
+    'حار',
+    'مقلي',
+    'مقليات',
+    'مقالي',
+    'بطاطا',
+    'بطاطس',
+    'فرايز',
+    'ودجز',
+    'اصابع',
+    'حلقات',
+    'كبه',
+    'سمبوس',
+    'بورك',
+    'ناجتس',
+    'ناغتس',
+    'تندرز',
+    'سناك',
+    'جانبي',
+    'hot',
+    'fried',
+    'fries',
+    'wedges',
+    'nugget',
+    'mozzarella stick',
+    'onion ring',
+    'side dish',
+    'sides',
+    'snack',
+    'finger',
+  ]);
+  if ((hasAppetizerWord && hasHotOrFryWord) || (!hasAppetizerWord && includesAnyKeyword(text, [
+    'مقبلات ساخن',
+    'مقليات',
+    'مقالي',
+    'بطاطا',
+    'بطاطس',
+    'فرايز',
+    'ودجز',
+    'اصابع جبن',
+    'حلقات بصل',
+    'اطباق جانبيه',
+    'اصناف جانبيه',
+    'جانبيه',
+    'مقرمشات جانبيه',
+    'hot appetizer',
+    'hot starter',
+    'hot mezze',
+    'fries',
+    'side dish',
+    'sides',
+    'finger food',
+  ]))) {
+    return 70;
+  }
+
+  // 4. Cold Appetizers, Salads & Soups — right before Hot Appetizers (Rank 60)
+  if (
+    hasAppetizerWord ||
+    includesAnyKeyword(text, [
+      'سلطه',
+      'سلطات',
+      'شوربه',
+      'شوربات',
+      'حساء',
+      'حمص',
+      'متبل',
+      'تبوله',
+      'فتوش',
+      'salad',
+      'soup',
+    ])
+  ) {
+    return 60;
+  }
+
+  // 5. Desserts & Sweets (Rank 45)
+  if (
+    includesAnyKeyword(text, [
+      'حلويات',
+      'حلي',
+      'حلا',
+      'كيك',
+      'وافل',
+      'كريب',
+      'بانكيك',
+      'بان كيك',
+      'بقلاوه',
+      'كنافه',
+      'بوظه',
+      'ايس كريم',
+      'موطه',
+      'دونات',
+      'تشيز كيك',
+      'تيراميسو',
+      'dessert',
+      'sweet',
+      'cake',
+      'waffle',
+      'crepe',
+      'pancake',
+      'ice cream',
+      'gelato',
+    ])
+  ) {
+    return 45;
+  }
+
+  // 6. Signature Main Dishes at the VERY TOP (Ranks 8..22)
+  if (
+    includesAnyKeyword(text, [
+      'عروض',
+      'عرض',
+      'اكثر مبيعا',
+      'الاكثر',
+      'مميز',
+      'بوكس',
+      'كومبو',
+      'offer',
+      'best seller',
+      'special',
+      'combo',
+      'box',
+      'deal',
+    ])
+  ) {
+    return 8;
+  }
+
+  if (includesAnyKeyword(text, ['برجر', 'برغر', 'همبرجر', 'همبرغر', 'سماش', 'burger', 'smash'])) {
+    return 10;
+  }
+
+  if (
+    includesAnyKeyword(text, [
+      'ريزو',
+      'ريسو',
+      'كرسبي',
+      'كريسبي',
+      'ستربس',
+      'زنجر',
+      'بروستد',
+      'كنتاكي',
+      'rizo',
+      'risotto',
+      'crispy',
+      'zinger',
+      'broasted',
+      'strips',
+    ])
+  ) {
+    return 12;
+  }
+
+  if (
+    includesAnyKeyword(text, [
+      'بيتزا',
+      'بتزا',
+      'بيزا',
+      'بيتسا',
+      'كالزوني',
+      'فطائر',
+      'فطاير',
+      'مناقيش',
+      'معجنات',
+      'pizza',
+      'calzone',
+      'fatayer',
+      'pie',
+    ])
+  ) {
+    return 14;
+  }
+
+  if (
+    includesAnyKeyword(text, [
+      'اطباق رئيسيه',
+      'الاطباق الرئيسيه',
+      'وجبات رئيسيه',
+      'وجبات',
+      'مشاوي',
+      'مشويات',
+      'كباب',
+      'تكه',
+      'ستيك',
+      'لحوم',
+      'غربي',
+      'شرقي',
+      'عراقي',
+      'مندي',
+      'برياني',
+      'قوزي',
+      'كبسه',
+      'دجاج',
+      'سمك',
+      'اسماك',
+      'بحريه',
+      'باستا',
+      'معكرونه',
+      'سباغيتي',
+      'نودلز',
+      'تاكو',
+      'فاهيتا',
+      'كاساديا',
+      'ريوق',
+      'فطور',
+      'main',
+      'grill',
+      'kebab',
+      'steak',
+      'pasta',
+      'meal',
+      'platter',
+      'seafood',
+      'chicken',
+      'beef',
+      'rice',
+      'biryani',
+      'mandi',
+    ])
+  ) {
+    return 16;
+  }
+
+  if (
+    includesAnyKeyword(text, [
+      'شاورما',
+      'شاورمه',
+      'كص',
+      'قص',
+      'صاج',
+      'سندويش',
+      'ساندويش',
+      'سندويتش',
+      'ساندويتش',
+      'سندويجات',
+      'لفات',
+      'راب',
+      'توست',
+      'هوت دوغ',
+      'كلوب',
+      'shawarma',
+      'gyro',
+      'sandwich',
+      'wrap',
+      'saj',
+      'sub',
+      'hotdog',
+    ])
+  ) {
+    return 18;
+  }
+
+  // Other unrecognized food categories sit after main categories & before desserts/appetizers/extras/drinks
+  return 26;
+}
+
+export function sortMenuCategoriesByImportance<T extends { name: string }>(categories: T[]): T[] {
+  return categories
+    .map((cat, index) => ({
+      cat,
+      index,
+      rank: getMenuCategorySortRank(cat.name),
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.cat);
+}
+
 function sanitizeExtractedMenu(
   raw: unknown,
   fallbackCurrency: string,
@@ -328,6 +699,8 @@ function sanitizeExtractedMenu(
     }
   }
 
+  const orderedCategories = sortMenuCategoriesByImportance(categories);
+
   return {
     restaurantName,
     tagline,
@@ -345,7 +718,7 @@ function sanitizeExtractedMenu(
     ...(extractedCoverUrls.length > 0 ? { extractedCoverUrls } : {}),
     ...(logoRegion ? { logoRegion } : {}),
     ...(coverRegion ? { coverRegion } : {}),
-    categories,
+    categories: orderedCategories,
   };
 }
 
@@ -473,7 +846,8 @@ Rules:
       : 'Omit logoRegion, coverRegion, and item imageRegion.'
   }
 10. For every item, also provide a concise 2-4 word English visual search phrase in "imageSearchQuery" describing the dish/drink/product (e.g. "double smash cheeseburger", "chicken shawarma wrap", "iced spanish latte") so missing photos can be looked up accurately.
-11. Never invent fake dishes or prices that are not present in the images.`;
+11. Order the "categories" array starting with signature/main dishes at the top (e.g. Offers, Burgers, Rizo/Crispy, Pizza, Grills, Main Meals, Shawarma/Sandwiches), followed by desserts/other sections, and ending with Appetizers, Hot Appetizers, Extras/Sauces, and finally Drinks/Beverages at the very bottom.
+12. Never invent fake dishes or prices that are not present in the images.`;
 
   const userPrompt = [
     `حلل صور المنيو المرفقة (${images.length} صورة، مفهرسة من 0 إلى ${images.length - 1}) واستخرج الهوية الكاملة للمشروع والمنيو الإلكتروني المنظم بالكامل.`,
@@ -996,7 +1370,8 @@ Rules:
    - "extractedCoverUrls": Select up to 4 exact verbatim URLs from the Candidate Image URLs suitable for wide hero/cover banners.
    - Item "imageUrl": For each item, if one of the provided Candidate Image URLs clearly belongs to that dish/item (by matching alt/hint/filename/context), copy its EXACT verbatim URL into "imageUrl". NEVER invent, modify, or guess URLs — ONLY use verbatim URLs present in the Candidate Image URLs list.
    - Item "imageSearchQuery": ALWAYS provide a concise 2-4 word English visual search phrase describing the dish/drink (e.g. "pepperoni pizza", "beef shawarma", "iced latte") so any missing photos can be retrieved cleanly.
-6. Never fabricate dishes or prices not supported by the webpage content.`;
+6. Order the "categories" array starting with main signature dishes at the top (e.g. Offers, Burgers, Rizo/Crispy, Pizza, Grills, Main Meals, Shawarma/Sandwiches), followed by desserts/other sections, and ending with Appetizers, Hot Appetizers, Extras/Sauces, and finally Drinks/Beverages at the very bottom.
+7. Never fabricate dishes or prices not supported by the webpage content.`;
 
   const userPrompt = [
     `استخرج المنيو الكامل وهوية المتجر والصور من محتوى رابط المنيو المرفق.`,
