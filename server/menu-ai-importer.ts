@@ -426,8 +426,8 @@ export async function extractMenuFromImagesWithGemini(params: {
   if (images.length === 0) {
     throw new MenuImporterError('يرجى إرفاق صورة واحدة على الأقل للمنيو.', 400);
   }
-  if (images.length > 12) {
-    throw new MenuImporterError('الحد الأقصى للتحليل في الدفعة الواحدة هو 12 صورة.', 400);
+  if (images.length > 50) {
+    throw new MenuImporterError('الحد الأقصى للتحليل في الدفعة الواحدة هو 50 صورة.', 400);
   }
 
   const imageParts = images.map((img) => {

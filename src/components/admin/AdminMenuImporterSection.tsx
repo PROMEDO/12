@@ -40,6 +40,7 @@ import {
   deleteDemoMenuApi,
   DemoMenuOptionsPayload,
   DemoMenuRecord,
+  ExtractedMenuDraft,
   extractMenuFromImagesApi,
   extractMenuFromUrlApi,
   fetchDemoMenusApi,
@@ -124,7 +125,8 @@ const DEMO_OPTION_LIST: Array<{ key: keyof DemoOptionToggleState; label: string 
   { key: 'autoFillImages', label: 'إكمال صور الأصناف تلقائياً' },
 ];
 
-const MAX_IMAGES = 12;
+const MAX_IMAGES = 100;
+const EXTRACT_BATCH_SIZE = 10;
 
 const PARTNER_DURATION_PRESETS = [
   { value: '30', label: 'شهر (30 يوم)' },
@@ -467,9 +469,13 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
       }
 
       const slice = validFiles.slice(0, remaining);
-      const compressed = await Promise.all(slice.map((f) => compressMenuImageFile(f)));
-      setAttachedImages((prev) => [...prev, ...compressed].slice(0, MAX_IMAGES));
       setAddModalError('');
+      const COMPRESS_CHUNK = 6;
+      for (let i = 0; i < slice.length; i += COMPRESS_CHUNK) {
+        const chunk = slice.slice(i, i + COMPRESS_CHUNK);
+        const compressed = await Promise.all(chunk.map((f) => compressMenuImageFile(f)));
+        setAttachedImages((prev) => [...prev, ...compressed].slice(0, MAX_IMAGES));
+      }
     },
     [attachedImages.length, showToast]
   );
@@ -587,23 +593,133 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
       let cleanCovers: string[] = [];
 
       if (chosenMode === 'images') {
-        updateJob(tempId, {
-          statusText: 'جارٍ تحليل الأقسام والأصناف بالذكاء الاصطناعي...',
-          progressPct: 38,
-        });
+        const totalBatches = Math.max(1, Math.ceil(snapshotImages.length / EXTRACT_BATCH_SIZE));
+        let mergedDraft: ExtractedMenuDraft | null = null;
+        const categoryMap = new Map<string, MenuImporterCategory>();
+        const mergedCategories: MenuImporterCategory[] = [];
+        const cuisineTagSet = new Set<string>();
 
-        const res = await extractMenuFromImagesApi({
-          images: snapshotImages.map((img) => ({
-            dataBase64: img.dataBase64,
-            mimeType: img.mimeType,
-            name: img.name,
-          })),
-          restaurantNameHint: snapshotNameHint || undefined,
-          currencyHint: 'د.ع',
-          generateMissingDescriptions: true,
-          detectImages: true,
-        });
-        draft = res.extracted;
+        for (let bIdx = 0; bIdx < totalBatches; bIdx += 1) {
+          const batchStart = bIdx * EXTRACT_BATCH_SIZE;
+          const batchImages = snapshotImages.slice(batchStart, batchStart + EXTRACT_BATCH_SIZE);
+          const pct = 20 + Math.round(((bIdx + 0.5) / totalBatches) * 38);
+          updateJob(tempId, {
+            statusText:
+              totalBatches > 1
+                ? `جارٍ تحليل الصور بالذكاء الاصطناعي (دفعة ${bIdx + 1} من ${totalBatches})...`
+                : 'جارٍ تحليل الأقسام والأصناف بالذكاء الاصطناعي...',
+            progressPct: pct,
+          });
+
+          const res = await extractMenuFromImagesApi({
+            images: batchImages.map((img) => ({
+              dataBase64: img.dataBase64,
+              mimeType: img.mimeType,
+              name: img.name,
+            })),
+            restaurantNameHint: snapshotNameHint || mergedDraft?.restaurantName || undefined,
+            currencyHint: mergedDraft?.currency || 'د.ع',
+            projectTypeHint: mergedDraft?.projectType || 'restaurant',
+            generateMissingDescriptions: true,
+            detectImages: true,
+          });
+
+          const part = res.extracted;
+          const offsetRegion = (reg?: MenuImageRegion): MenuImageRegion | undefined =>
+            reg
+              ? {
+                  ...reg,
+                  imageIndex: Math.min(
+                    snapshotImages.length - 1,
+                    Math.max(0, reg.imageIndex + batchStart)
+                  ),
+                }
+              : undefined;
+
+          if (!mergedDraft) {
+            mergedDraft = {
+              ...part,
+              logoRegion: offsetRegion(part.logoRegion),
+              coverRegion: offsetRegion(part.coverRegion),
+              categories: [],
+            };
+          } else {
+            if (!mergedDraft.restaurantName && part.restaurantName) {
+              mergedDraft.restaurantName = part.restaurantName;
+            }
+            if (!mergedDraft.tagline && part.tagline) mergedDraft.tagline = part.tagline;
+            if (!mergedDraft.aboutText && part.aboutText) mergedDraft.aboutText = part.aboutText;
+            if (!mergedDraft.brandColor && part.brandColor) mergedDraft.brandColor = part.brandColor;
+            if (!mergedDraft.phoneDetected && part.phoneDetected) {
+              mergedDraft.phoneDetected = part.phoneDetected;
+            }
+            if (!mergedDraft.prepTime && part.prepTime) mergedDraft.prepTime = part.prepTime;
+            if (!mergedDraft.deliveryTime && part.deliveryTime) mergedDraft.deliveryTime = part.deliveryTime;
+            if (!mergedDraft.taxNote && part.taxNote) mergedDraft.taxNote = part.taxNote;
+            if (!mergedDraft.logoRegion && part.logoRegion) {
+              mergedDraft.logoRegion = offsetRegion(part.logoRegion);
+            }
+            if (!mergedDraft.coverRegion && part.coverRegion) {
+              mergedDraft.coverRegion = offsetRegion(part.coverRegion);
+            }
+            if (part.social) {
+              mergedDraft.social = {
+                instagram: mergedDraft.social?.instagram || part.social.instagram || '',
+                facebook: mergedDraft.social?.facebook || part.social.facebook || '',
+                tiktok: mergedDraft.social?.tiktok || part.social.tiktok || '',
+                whatsapp: mergedDraft.social?.whatsapp || part.social.whatsapp || '',
+              };
+            }
+          }
+
+          for (const tag of part.cuisineTags || []) {
+            const cleanTag = String(tag || '').trim();
+            if (cleanTag && cuisineTagSet.size < 6) {
+              cuisineTagSet.add(cleanTag);
+            }
+          }
+
+          for (const cat of part.categories || []) {
+            const catKey = (cat.name || '').trim().toLowerCase();
+            if (!catKey) continue;
+            const offsetItems = (cat.items || []).map((it) => ({
+              ...it,
+              ...(it.imageRegion ? { imageRegion: offsetRegion(it.imageRegion) } : {}),
+            }));
+            const existing = categoryMap.get(catKey);
+            if (existing) {
+              existing.items.push(...offsetItems);
+            } else {
+              const nextCat: MenuImporterCategory = {
+                name: cat.name,
+                emoji: cat.emoji || '🍽️',
+                ...(cat.subtitle ? { subtitle: cat.subtitle } : {}),
+                items: [...offsetItems],
+              };
+              categoryMap.set(catKey, nextCat);
+              mergedCategories.push(nextCat);
+            }
+          }
+        }
+
+        draft = {
+          ...(mergedDraft || {
+            restaurantName: snapshotNameHint || '',
+            tagline: '',
+            aboutText: '',
+            currency: 'د.ع',
+            projectType: 'restaurant',
+            brandColor: '#059669',
+            cuisineTags: [],
+            phoneDetected: '',
+            prepTime: '',
+            deliveryTime: '',
+            taxNote: '',
+            categories: [],
+          }),
+          cuisineTags: Array.from(cuisineTagSet),
+          categories: mergedCategories,
+        };
 
         updateJob(tempId, {
           title: draft.restaurantName || jobTitle,
@@ -680,7 +796,7 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
         const missingEntries: Array<{ key: string; name: string; searchQuery?: string; categoryName?: string }> = [];
         rawCategories.forEach((cat, cIdx) => {
           cat.items.forEach((it, iIdx) => {
-            if (!it.image && missingEntries.length < 60) {
+            if (!it.image && missingEntries.length < 240) {
               missingEntries.push({
                 key: `${cIdx}_${iIdx}`,
                 name: it.name,
@@ -697,8 +813,12 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
             progressPct: 78,
           });
           try {
-            const fillRes = await autoFillMenuImagesApi(missingEntries);
-            const imgMap = fillRes.images || {};
+            const imgMap: Record<string, string> = {};
+            for (let i = 0; i < missingEntries.length; i += 80) {
+              const chunk = missingEntries.slice(i, i + 80);
+              const fillRes = await autoFillMenuImagesApi(chunk);
+              Object.assign(imgMap, fillRes.images || {});
+            }
             finalCategories = rawCategories.map((cat, cIdx) => ({
               ...cat,
               items: cat.items.map((it, iIdx) => ({
