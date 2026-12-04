@@ -329,6 +329,13 @@ export const AdminDatabaseSection: React.FC<AdminDatabaseSectionProps> = ({
       const res = await deleteAllUnusedSiteImagesApi(targetIds);
       setConfirmDeleteAllOpen(false);
       setPreviewImage(null);
+      if (targetIds) {
+        const deletedSet = new Set(targetIds);
+        setUnusedImages((prev) => prev.filter((item) => !deletedSet.has(item.id)));
+      } else if (res.deletedCount > 0) {
+        setUnusedImages([]);
+        setStudioTotalBytes(0);
+      }
       showToast(
         res.deletedCount > 0
           ? `تم حذف ${res.deletedCount} صورة مهملة وتوفير ${formatBytes(res.reclaimedBytes)}`
@@ -1162,12 +1169,14 @@ export const AdminDatabaseSection: React.FC<AdminDatabaseSectionProps> = ({
       {editingRow &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="modal-backdrop" onClick={() => !savingEdit && setEditingRow(null)} style={{ zIndex: 99999 }}>
+          <div className="mp-act-backdrop" onClick={() => !savingEdit && setEditingRow(null)}>
             <motion.div
-              className="modal-card"
+              className="mp-modal-card"
               onClick={(e) => e.stopPropagation()}
               dir="rtl"
-              style={{ maxWidth: '640px', width: '95%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
+              role="dialog"
+              aria-modal="true"
+              style={{ maxWidth: '640px', width: '95%', maxHeight: '88vh', padding: '20px', display: 'flex', flexDirection: 'column' }}
               {...dashModalMotion(prefersReducedMotion)}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingBottom: '10px', borderBottom: '1px solid var(--line)' }}>
@@ -1239,12 +1248,14 @@ export const AdminDatabaseSection: React.FC<AdminDatabaseSectionProps> = ({
       {deletingRow &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="modal-backdrop" onClick={() => !deletingBusy && setDeletingRow(null)} style={{ zIndex: 99999 }}>
+          <div className="mp-act-backdrop" onClick={() => !deletingBusy && setDeletingRow(null)}>
             <motion.div
-              className="modal-card"
+              className="mp-modal-card"
               onClick={(e) => e.stopPropagation()}
               dir="rtl"
-              style={{ maxWidth: '440px', width: '94%' }}
+              role="dialog"
+              aria-modal="true"
+              style={{ maxWidth: '440px', width: '94%', padding: '20px' }}
               {...dashModalMotion(prefersReducedMotion)}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#ef4444', fontWeight: 800, marginBottom: '10px' }}>
@@ -1296,15 +1307,17 @@ export const AdminDatabaseSection: React.FC<AdminDatabaseSectionProps> = ({
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="modal-backdrop"
+            className="mp-act-backdrop"
             onClick={() => !deletingAllImages && setConfirmDeleteAllOpen(false)}
-            style={{ zIndex: 99999 }}
           >
             <motion.div
-              className="modal-card"
+              className="mp-modal-card"
               onClick={(e) => e.stopPropagation()}
               dir="rtl"
-              style={{ maxWidth: '430px', width: '94%' }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="تأكيد حذف الصور المهملة"
+              style={{ maxWidth: '430px', width: '94%', padding: '20px' }}
               {...dashModalMotion(prefersReducedMotion)}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#ef4444', fontWeight: 800, marginBottom: '10px' }}>
@@ -1351,15 +1364,16 @@ export const AdminDatabaseSection: React.FC<AdminDatabaseSectionProps> = ({
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="modal-backdrop"
+            className="mp-act-backdrop"
             onClick={() => setPreviewImage(null)}
-            style={{ zIndex: 99999 }}
           >
             <motion.div
-              className="modal-card"
+              className="mp-modal-card"
               onClick={(e) => e.stopPropagation()}
               dir="rtl"
-              style={{ maxWidth: '620px', width: '94%', display: 'flex', flexDirection: 'column', gap: '12px' }}
+              role="dialog"
+              aria-modal="true"
+              style={{ maxWidth: '620px', width: '94%', padding: '20px', display: 'flex', flexDirection: 'column', gap: '12px' }}
               {...dashModalMotion(prefersReducedMotion)}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>

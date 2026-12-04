@@ -2265,8 +2265,12 @@ export function createAdminRouter(): Router {
       const resolved = path.resolve(currentDir, entry.name);
       if (!resolved.startsWith(rootDir + path.sep)) continue;
       removeEmptySubdirs(rootDir, resolved);
-      if (fs.readdirSync(resolved).length === 0) {
-        fs.rmdirSync(resolved);
+      try {
+        if (fs.readdirSync(resolved).length === 0) {
+          fs.rmdirSync(resolved);
+        }
+      } catch {
+        // ignore non-empty or busy folder
       }
     }
   }
@@ -4942,7 +4946,9 @@ export function createAdminRouter(): Router {
 
       const publicUrl = `/uploads/${file.relPosix}`;
       const isReferenced =
-        referenceCorpus.includes(publicUrl) || referenceCorpus.includes(file.relPosix);
+        referenceCorpus.includes(publicUrl) ||
+        referenceCorpus.includes(file.relPosix) ||
+        (mediaMatch ? referenceCorpus.includes(`/api/media/file/${mediaMatch[1]}`) : false);
       if (!isReferenced) {
         const distCandidate = path.resolve(distUploadsDir, file.relPosix.split('/').join(path.sep));
         const safeDistPath = distCandidate.startsWith(distUploadsDir + path.sep) ? distCandidate : undefined;
@@ -5062,8 +5068,8 @@ export function createAdminRouter(): Router {
         );
       }
     }
-    if (updates.length > 0) {
-      await Promise.all(updates);
+    for (let i = 0; i < updates.length; i += 10) {
+      await Promise.all(updates.slice(i, i + 10));
     }
   };
 
@@ -5082,8 +5088,12 @@ export function createAdminRouter(): Router {
       if (item.source === 'uploads' && item.absPath) {
         const resolved = path.resolve(item.absPath);
         if (resolved.startsWith(ctx.uploadsDir + path.sep) && fs.existsSync(resolved)) {
-          fs.unlinkSync(resolved);
-          removedThisItem = true;
+          try {
+            fs.unlinkSync(resolved);
+            removedThisItem = true;
+          } catch {
+            // keep going if one file cannot be unlinked
+          }
         }
         if (item.distAbsPath && fs.existsSync(item.distAbsPath)) {
           try {
@@ -5092,14 +5102,18 @@ export function createAdminRouter(): Router {
             // ignore dist copy failure
           }
         }
-        if (item.mediaFileId) {
+        if (removedThisItem && item.mediaFileId) {
           mediaIds.add(item.mediaFileId);
         }
       } else if (item.source === 'aistudio' && item.absPath) {
         const resolved = path.resolve(item.absPath);
         if (resolved.startsWith(ctx.aistudioDir + path.sep) && fs.existsSync(resolved)) {
-          fs.unlinkSync(resolved);
-          removedThisItem = true;
+          try {
+            fs.unlinkSync(resolved);
+            removedThisItem = true;
+          } catch {
+            // keep going if one file cannot be unlinked
+          }
         }
         if (item.distAbsPath && fs.existsSync(item.distAbsPath)) {
           try {
@@ -5123,12 +5137,16 @@ export function createAdminRouter(): Router {
     removeEmptySubdirs(ctx.uploadsDir, ctx.uploadsDir);
 
     if (mediaIds.size > 0) {
-      await Promise.all(
-        [...mediaIds].flatMap((fid) => [
-          deleteInternalStoreItem(`media_files/${fid}`).catch(() => {}),
-          deleteInternalStoreItem(`media_owners/${fid}`).catch(() => {}),
-        ])
-      );
+      const idList = [...mediaIds];
+      for (let i = 0; i < idList.length; i += 15) {
+        const batch = idList.slice(i, i + 15);
+        await Promise.all(
+          batch.flatMap((fid) => [
+            deleteInternalStoreItem(`media_files/${fid}`).catch(() => {}),
+            deleteInternalStoreItem(`media_owners/${fid}`).catch(() => {}),
+          ])
+        );
+      }
     }
 
     await cleanupRestaurantMediaLibraryRefs(ctx.allData, deletedUrls);
@@ -5214,6 +5232,8 @@ export function createAdminRouter(): Router {
     requireAdminOrStaff(),
     async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
+      req.setTimeout(120_000);
+      res.setTimeout(120_000);
       if (!assertPlatformOwnerAdmin(req, res)) return;
       try {
         const body = (req.body || {}) as { confirm?: unknown; ids?: unknown };
