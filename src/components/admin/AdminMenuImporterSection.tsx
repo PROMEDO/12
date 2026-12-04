@@ -35,23 +35,20 @@ import { PricingPlan, Session } from '../../types';
 import { AppSelect } from '../AppSelect';
 import { QRCodeView, QrBgPreset } from '../QRCodeView';
 import {
-  autoFillMenuImagesApi,
+  BackgroundImportJob,
   cleanupExpiredDemoMenusApi,
+  createMenuImportJobApi,
   deleteDemoMenuApi,
-  DemoMenuOptionsPayload,
   DemoMenuRecord,
-  ExtractedMenuDraft,
-  extractMenuFromImagesApi,
-  extractMenuFromUrlApi,
+  dismissMenuImportJobApi,
   fetchDemoMenusApi,
   fetchImporterTargetAccountsApi,
-  MenuImageRegion,
-  MenuImporterCategory,
-  MenuImporterItem,
+  fetchMenuImportJobsApi,
   promoteDemoMenuApi,
-  publishImportedMenuApi,
+  startMenuImportJobApi,
   TargetAccountOption,
   updateDemoMenuSlugApi,
+  uploadMenuImportJobChunkApi,
 } from '../../utils/adminApi';
 import {
   impersonateWithServer,
@@ -76,17 +73,6 @@ interface AttachedMenuImage {
   mimeType: string;
   dataBase64: string;
   previewUrl: string;
-}
-
-interface PendingImportJob {
-  tempId: string;
-  title: string;
-  slug: string;
-  sourceType: 'images' | 'url';
-  previewUrl?: string;
-  statusText: string;
-  progressPct: number;
-  error?: string;
 }
 
 interface DemoOptionToggleState {
@@ -126,7 +112,7 @@ const DEMO_OPTION_LIST: Array<{ key: keyof DemoOptionToggleState; label: string 
 ];
 
 const MAX_IMAGES = 100;
-const EXTRACT_BATCH_SIZE = 10;
+const UPLOAD_CHUNK_SIZE = 3;
 
 const PARTNER_DURATION_PRESETS = [
   { value: '30', label: 'شهر (30 يوم)' },
@@ -212,57 +198,6 @@ async function compressMenuImageFile(file: File): Promise<AttachedMenuImage> {
   };
 }
 
-async function cropImageRegion(
-  images: AttachedMenuImage[],
-  region: MenuImageRegion | undefined,
-  maxOutDim = 480,
-  padPct = 0.03
-): Promise<string> {
-  if (!region) return '';
-  const source = images[region.imageIndex];
-  if (!source) return '';
-
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('crop-load-fail'));
-      el.src = source.previewUrl;
-    });
-
-    const w = img.naturalWidth || img.width || 1;
-    const h = img.naturalHeight || img.height || 1;
-
-    const rawW = (region.xmax - region.xmin) / 1000;
-    const rawH = (region.ymax - region.ymin) / 1000;
-    const padX = rawW * padPct;
-    const padY = rawH * padPct;
-
-    const x0 = Math.max(0, Math.floor((region.xmin / 1000 - padX) * w));
-    const y0 = Math.max(0, Math.floor((region.ymin / 1000 - padY) * h));
-    const x1 = Math.min(w, Math.ceil((region.xmax / 1000 + padX) * w));
-    const y1 = Math.min(h, Math.ceil((region.ymax / 1000 + padY) * h));
-
-    const cropW = Math.max(16, x1 - x0);
-    const cropH = Math.max(16, y1 - y0);
-    const scale = Math.min(1, maxOutDim / Math.max(cropW, cropH));
-    const outW = Math.max(16, Math.round(cropW * scale));
-    const outH = Math.max(16, Math.round(cropH * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return '';
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, outW, outH);
-    ctx.drawImage(img, x0, y0, cropW, cropH, 0, 0, outW, outH);
-    return canvas.toDataURL('image/jpeg', 0.84);
-  } catch {
-    return '';
-  }
-}
-
 export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> = ({
   session,
   plans,
@@ -272,9 +207,11 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
   showToast,
 }) => {
   const modalFileInputRef = useRef<HTMLInputElement>(null);
+  const handledCompletedIdsRef = useRef<Set<string>>(new Set());
+  const localUploadingIdsRef = useRef<Set<string>>(new Set());
 
   // Registry State
-  const [pendingJobs, setPendingJobs] = useState<PendingImportJob[]>([]);
+  const [pendingJobs, setPendingJobs] = useState<BackgroundImportJob[]>([]);
   const [demos, setDemos] = useState<DemoMenuRecord[]>([]);
   const [demosLoading, setDemosLoading] = useState(true);
   const [newlyCreatedRid, setNewlyCreatedRid] = useState<string | null>(null);
@@ -293,6 +230,7 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
   const [mandatorySlugInput, setMandatorySlugInput] = useState('');
   const [demoOptions, setDemoOptions] = useState<DemoOptionToggleState>(DEFAULT_DEMO_OPTIONS);
   const [addModalError, setAddModalError] = useState('');
+  const [isSubmittingModal, setIsSubmittingModal] = useState(false);
   const [isDraggingInModal, setIsDraggingInModal] = useState(false);
 
   // Row Actions & Confirm Delete Modals
@@ -342,9 +280,73 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
     }
   }, []);
 
+  const syncJobsFromServer = useCallback(async () => {
+    try {
+      const res = await fetchMenuImportJobsApi();
+      const serverJobs = res.jobs || [];
+
+      const completedFresh = serverJobs.filter(
+        (j) => j.status === 'completed' && !handledCompletedIdsRef.current.has(j.id)
+      );
+
+      for (const job of completedFresh) {
+        handledCompletedIdsRef.current.add(job.id);
+      }
+
+      // Update UI immediately (keep local upload-error cards untouched unless replaced)
+      const visibleServerJobs = serverJobs.filter((j) => j.status !== 'completed');
+      setPendingJobs((prev) => {
+        const localOnlyErrors = prev.filter(
+          (p) => p.status === 'error' && !visibleServerJobs.some((s) => s.id === p.id)
+        );
+        return [...visibleServerJobs, ...localOnlyErrors];
+      });
+
+      if (completedFresh.length > 0) {
+        await syncFromServer();
+        await loadDemosRegistry();
+        for (const job of completedFresh) {
+          if (job.result?.rid) {
+            setNewlyCreatedRid(job.result.rid);
+          }
+          logActivity(
+            session.phone || session.email || 'الإدارة',
+            job.sourceType === 'url' ? 'إنشاء منيو ديمو من رابط' : 'إنشاء منيو ديمو من الصور',
+            `${job.result?.restaurantName || job.title} (${job.result?.catsCount || 0} أقسام، ${job.result?.itemsCount || 0} صنف)`,
+            'partner'
+          );
+          showToast(`تمت إضافة "${job.result?.restaurantName || job.title}" بنجاح`);
+          void dismissMenuImportJobApi(job.id).catch(() => {});
+        }
+        onRefresh();
+      }
+    } catch {
+      // ignore transient poll failures
+    }
+  }, [loadDemosRegistry, onRefresh, session.email, session.phone, showToast]);
+
   useEffect(() => {
     void loadDemosRegistry();
-  }, [loadDemosRegistry]);
+    void syncJobsFromServer();
+  }, [loadDemosRegistry, syncJobsFromServer]);
+
+  const hasBackgroundServerJobs = useMemo(
+    () =>
+      pendingJobs.some(
+        (j) =>
+          j.status === 'processing' ||
+          (j.status === 'uploading' && !localUploadingIdsRef.current.has(j.id))
+      ),
+    [pendingJobs]
+  );
+
+  useEffect(() => {
+    if (!hasBackgroundServerJobs) return;
+    const timer = window.setInterval(() => {
+      void syncJobsFromServer();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasBackgroundServerJobs, syncJobsFromServer]);
 
   const loadTargetAccounts = useCallback(async () => {
     setAccountsLoading(true);
@@ -428,14 +430,20 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
     [demos]
   );
 
-  const updateJob = useCallback((tempId: string, patch: Partial<PendingImportJob>) => {
-    setPendingJobs((prev) =>
-      prev.map((j) => (j.tempId === tempId ? { ...j, ...patch } : j))
-    );
+  const upsertJob = useCallback((nextJob: BackgroundImportJob) => {
+    setPendingJobs((prev) => {
+      const exists = prev.some((j) => j.id === nextJob.id);
+      if (exists) {
+        return prev.map((j) => (j.id === nextJob.id ? nextJob : j));
+      }
+      return [nextJob, ...prev];
+    });
   }, []);
 
-  const dismissJob = useCallback((tempId: string) => {
-    setPendingJobs((prev) => prev.filter((j) => j.tempId !== tempId));
+  const dismissJob = useCallback((jobId: string) => {
+    localUploadingIdsRef.current.delete(jobId);
+    setPendingJobs((prev) => prev.filter((j) => j.id !== jobId));
+    void dismissMenuImportJobApi(jobId).catch(() => {});
   }, []);
 
   const openAddMenuModal = useCallback(() => {
@@ -521,6 +529,7 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
 
   const handleCreateMenuSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingModal) return;
     setAddModalError('');
 
     if (!sourceChoice) {
@@ -565,343 +574,104 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
     const snapshotUrl = trimmedUrl;
     const snapshotNameHint = nameHintInput.trim();
     const snapshotOpts = { ...demoOptions };
-    const tempId = makeUid('job');
 
-    const jobTitle =
-      snapshotNameHint ||
-      (chosenMode === 'url'
-        ? snapshotUrl.replace(/^https?:\/\//i, '').split('/')[0]
-        : `منيو جديد (${snapshotImages.length} ${snapshotImages.length === 1 ? 'صورة' : 'صور'})`);
-
-    setAddModalOpen(false);
-    setPendingJobs((prev) => [
-      {
-        tempId,
-        title: jobTitle,
-        slug: cleanSlug,
-        sourceType: chosenMode,
-        previewUrl: chosenMode === 'images' ? snapshotImages[0]?.previewUrl : undefined,
-        statusText: chosenMode === 'url' ? 'جارٍ سحب بيانات وصور الرابط...' : 'جارٍ قراءة وتحليل صور المنيو...',
-        progressPct: 16,
-      },
-      ...prev,
-    ]);
-
+    setIsSubmittingModal(true);
+    let createdJob: BackgroundImportJob;
     try {
-      let draft;
-      let cleanLogo = '';
-      let cleanCovers: string[] = [];
-
-      if (chosenMode === 'images') {
-        const totalBatches = Math.max(1, Math.ceil(snapshotImages.length / EXTRACT_BATCH_SIZE));
-        let mergedDraft: ExtractedMenuDraft | null = null;
-        const categoryMap = new Map<string, MenuImporterCategory>();
-        const mergedCategories: MenuImporterCategory[] = [];
-        const cuisineTagSet = new Set<string>();
-
-        for (let bIdx = 0; bIdx < totalBatches; bIdx += 1) {
-          const batchStart = bIdx * EXTRACT_BATCH_SIZE;
-          const batchImages = snapshotImages.slice(batchStart, batchStart + EXTRACT_BATCH_SIZE);
-          const pct = 20 + Math.round(((bIdx + 0.5) / totalBatches) * 38);
-          updateJob(tempId, {
-            statusText:
-              totalBatches > 1
-                ? `جارٍ تحليل الصور بالذكاء الاصطناعي (دفعة ${bIdx + 1} من ${totalBatches})...`
-                : 'جارٍ تحليل الأقسام والأصناف بالذكاء الاصطناعي...',
-            progressPct: pct,
-          });
-
-          const res = await extractMenuFromImagesApi({
-            images: batchImages.map((img) => ({
-              dataBase64: img.dataBase64,
-              mimeType: img.mimeType,
-              name: img.name,
-            })),
-            restaurantNameHint: snapshotNameHint || mergedDraft?.restaurantName || undefined,
-            currencyHint: mergedDraft?.currency || 'د.ع',
-            projectTypeHint: mergedDraft?.projectType || 'restaurant',
-            generateMissingDescriptions: true,
-            detectImages: true,
-          });
-
-          const part = res.extracted;
-          const offsetRegion = (reg?: MenuImageRegion): MenuImageRegion | undefined =>
-            reg
-              ? {
-                  ...reg,
-                  imageIndex: Math.min(
-                    snapshotImages.length - 1,
-                    Math.max(0, reg.imageIndex + batchStart)
-                  ),
-                }
-              : undefined;
-
-          if (!mergedDraft) {
-            mergedDraft = {
-              ...part,
-              logoRegion: offsetRegion(part.logoRegion),
-              coverRegion: offsetRegion(part.coverRegion),
-              categories: [],
-            };
-          } else {
-            if (!mergedDraft.restaurantName && part.restaurantName) {
-              mergedDraft.restaurantName = part.restaurantName;
-            }
-            if (!mergedDraft.tagline && part.tagline) mergedDraft.tagline = part.tagline;
-            if (!mergedDraft.aboutText && part.aboutText) mergedDraft.aboutText = part.aboutText;
-            if (!mergedDraft.brandColor && part.brandColor) mergedDraft.brandColor = part.brandColor;
-            if (!mergedDraft.phoneDetected && part.phoneDetected) {
-              mergedDraft.phoneDetected = part.phoneDetected;
-            }
-            if (!mergedDraft.prepTime && part.prepTime) mergedDraft.prepTime = part.prepTime;
-            if (!mergedDraft.deliveryTime && part.deliveryTime) mergedDraft.deliveryTime = part.deliveryTime;
-            if (!mergedDraft.taxNote && part.taxNote) mergedDraft.taxNote = part.taxNote;
-            if (!mergedDraft.logoRegion && part.logoRegion) {
-              mergedDraft.logoRegion = offsetRegion(part.logoRegion);
-            }
-            if (!mergedDraft.coverRegion && part.coverRegion) {
-              mergedDraft.coverRegion = offsetRegion(part.coverRegion);
-            }
-            if (part.social) {
-              mergedDraft.social = {
-                instagram: mergedDraft.social?.instagram || part.social.instagram || '',
-                facebook: mergedDraft.social?.facebook || part.social.facebook || '',
-                tiktok: mergedDraft.social?.tiktok || part.social.tiktok || '',
-                whatsapp: mergedDraft.social?.whatsapp || part.social.whatsapp || '',
-              };
-            }
-          }
-
-          for (const tag of part.cuisineTags || []) {
-            const cleanTag = String(tag || '').trim();
-            if (cleanTag && cuisineTagSet.size < 6) {
-              cuisineTagSet.add(cleanTag);
-            }
-          }
-
-          for (const cat of part.categories || []) {
-            const catKey = (cat.name || '').trim().toLowerCase();
-            if (!catKey) continue;
-            const offsetItems = (cat.items || []).map((it) => ({
-              ...it,
-              ...(it.imageRegion ? { imageRegion: offsetRegion(it.imageRegion) } : {}),
-            }));
-            const existing = categoryMap.get(catKey);
-            if (existing) {
-              existing.items.push(...offsetItems);
-            } else {
-              const nextCat: MenuImporterCategory = {
-                name: cat.name,
-                emoji: cat.emoji || '🍽️',
-                ...(cat.subtitle ? { subtitle: cat.subtitle } : {}),
-                items: [...offsetItems],
-              };
-              categoryMap.set(catKey, nextCat);
-              mergedCategories.push(nextCat);
-            }
-          }
-        }
-
-        draft = {
-          ...(mergedDraft || {
-            restaurantName: snapshotNameHint || '',
-            tagline: '',
-            aboutText: '',
-            currency: 'د.ع',
-            projectType: 'restaurant',
-            brandColor: '#059669',
-            cuisineTags: [],
-            phoneDetected: '',
-            prepTime: '',
-            deliveryTime: '',
-            taxNote: '',
-            categories: [],
-          }),
-          cuisineTags: Array.from(cuisineTagSet),
-          categories: mergedCategories,
-        };
-
-        updateJob(tempId, {
-          title: draft.restaurantName || jobTitle,
-          statusText: 'جارٍ استخراج الشعار والغلاف وصور الأطباق...',
-          progressPct: 62,
-        });
-
-        const [croppedLogo, croppedCover] = await Promise.all([
-          cropImageRegion(snapshotImages, draft.logoRegion, 400, 0.08),
-          cropImageRegion(snapshotImages, draft.coverRegion, 1200, 0.03),
-        ]);
-        cleanLogo = croppedLogo || '';
-        if (croppedCover) cleanCovers = [croppedCover];
-      } else {
-        updateJob(tempId, {
-          statusText: 'جارٍ جلب وسحب المنيو والصور من الرابط...',
-          progressPct: 36,
-        });
-
-        const res = await extractMenuFromUrlApi({
-          url: snapshotUrl,
-          restaurantNameHint: snapshotNameHint || undefined,
-          currencyHint: 'د.ع',
-          generateMissingDescriptions: true,
-        });
-        draft = res.extracted;
-        cleanLogo = draft.extractedLogoUrl || '';
-        cleanCovers = Array.isArray(draft.extractedCoverUrls) ? draft.extractedCoverUrls.slice(0, 5) : [];
-        if (cleanLogo || cleanCovers[0]) {
-          updateJob(tempId, {
-            previewUrl: cleanLogo || cleanCovers[0],
-            title: draft.restaurantName || jobTitle,
-            statusText: 'تم سحب بيانات المنيو، جارٍ تجهيز الأصناف...',
-            progressPct: 64,
-          });
-        }
-      }
-
-      const rawCategories: MenuImporterCategory[] = await Promise.all(
-        (draft.categories || []).map(async (cat) => {
-          const items = await Promise.all(
-            (cat.items || []).map(async (it): Promise<MenuImporterItem> => {
-              let itemImg = it.imageUrl || it.image || '';
-              if (!itemImg && chosenMode === 'images' && it.imageRegion) {
-                itemImg = await cropImageRegion(snapshotImages, it.imageRegion, 420, 0.02);
-              }
-              return {
-                name: it.name,
-                ...(it.description ? { description: it.description } : {}),
-                ...(itemImg ? { image: itemImg } : {}),
-                ...(it.imageSearchQuery ? { imageSearchQuery: it.imageSearchQuery } : {}),
-                price: Math.max(0, Number(it.price) || 0),
-                ...(it.beforePrice && Number(it.beforePrice) > (Number(it.price) || 0)
-                  ? { beforePrice: Number(it.beforePrice) }
-                  : {}),
-                ...(it.calories ? { calories: it.calories } : {}),
-                ...(it.sizes?.length ? { sizes: it.sizes } : {}),
-                ...(it.extras?.length ? { extras: it.extras } : {}),
-                ...(it.choices?.length ? { choices: it.choices } : {}),
-              };
-            })
-          );
-          return {
-            name: cat.name,
-            emoji: cat.emoji || '🍽️',
-            ...(cat.subtitle ? { subtitle: cat.subtitle } : {}),
-            items,
-          };
-        })
-      );
-
-      let finalCategories = rawCategories;
-      if (snapshotOpts.autoFillImages) {
-        const missingEntries: Array<{ key: string; name: string; searchQuery?: string; categoryName?: string }> = [];
-        rawCategories.forEach((cat, cIdx) => {
-          cat.items.forEach((it, iIdx) => {
-            if (!it.image && missingEntries.length < 240) {
-              missingEntries.push({
-                key: `${cIdx}_${iIdx}`,
-                name: it.name,
-                searchQuery: it.imageSearchQuery || it.name,
-                categoryName: cat.name,
-              });
-            }
-          });
-        });
-
-        if (missingEntries.length > 0) {
-          updateJob(tempId, {
-            statusText: `جارٍ إكمال صور الأصناف (${missingEntries.length} صنف)...`,
-            progressPct: 78,
-          });
-          try {
-            const imgMap: Record<string, string> = {};
-            for (let i = 0; i < missingEntries.length; i += 80) {
-              const chunk = missingEntries.slice(i, i + 80);
-              const fillRes = await autoFillMenuImagesApi(chunk);
-              Object.assign(imgMap, fillRes.images || {});
-            }
-            finalCategories = rawCategories.map((cat, cIdx) => ({
-              ...cat,
-              items: cat.items.map((it, iIdx) => ({
-                ...it,
-                image: it.image || imgMap[`${cIdx}_${iIdx}`] || undefined,
-              })),
-            }));
-          } catch {
-            // keep extracted items even if image search fails
-          }
-        }
-      }
-
-      updateJob(tempId, {
-        statusText: 'جارٍ نشر المنيو وتفعيل الإضافات وتوليد QR...',
-        progressPct: 92,
-      });
-
-      const demoOptionsPayload: DemoMenuOptionsPayload = {
-        randomItemDiscount: snapshotOpts.randomItemDiscount,
-        dineInDiscount: snapshotOpts.dineInDiscount,
-        welcomePopup: snapshotOpts.welcomePopup,
-        happyHour: snapshotOpts.happyHour,
-        announcementBar: snapshotOpts.announcementBar,
-        countdownTimer: snapshotOpts.countdownTimer,
-        loyaltyPoints: snapshotOpts.loyaltyAndReviews,
-        customerReviews: snapshotOpts.loyaltyAndReviews,
-        workingHoursAndZones: snapshotOpts.workingHoursAndZones,
-      };
-
-      const publishResult = await publishImportedMenuApi({
-        mode: 'demo_support',
-        requireSlug: true,
+      const createRes = await createMenuImportJobApi({
+        sourceType: chosenMode,
         slug: cleanSlug,
-        autoFillMissingImages: snapshotOpts.autoFillImages,
-        projectName: snapshotNameHint || (draft.restaurantName || '').trim() || 'منيو تجريبي',
-        ownerName: 'منيو تجريبي - دعم المنصة',
-        projectType: draft.projectType || 'restaurant',
+        url: chosenMode === 'url' ? snapshotUrl : undefined,
+        restaurantNameHint: snapshotNameHint || undefined,
+        totalImages: chosenMode === 'images' ? snapshotImages.length : 0,
         planId: 'vip',
         planName: 'باقة الاعمال الشاملة',
         durationDays: 14,
-        isPaid: true,
-        currency: (draft.currency || '').trim() || 'د.ع',
-        tagline: draft.tagline || '',
-        aboutText: draft.aboutText || '',
-        cuisineTags: draft.cuisineTags || [],
-        prepTime: draft.prepTime || '',
-        deliveryTime: draft.deliveryTime || '',
-        taxNote: draft.taxNote || '',
-        logo: cleanLogo || undefined,
-        coverImage: cleanCovers[0] || undefined,
-        coverImages: cleanCovers,
-        social: draft.social,
-        themeShape: 'toters',
-        color: draft.brandColor || '#059669',
-        demoOptions: demoOptionsPayload,
-        categories: finalCategories,
+        demoOptions: {
+          randomItemDiscount: snapshotOpts.randomItemDiscount,
+          dineInDiscount: snapshotOpts.dineInDiscount,
+          welcomePopup: snapshotOpts.welcomePopup,
+          happyHour: snapshotOpts.happyHour,
+          announcementBar: snapshotOpts.announcementBar,
+          countdownTimer: snapshotOpts.countdownTimer,
+          loyaltyAndReviews: snapshotOpts.loyaltyAndReviews,
+          workingHoursAndZones: snapshotOpts.workingHoursAndZones,
+          autoFillImages: snapshotOpts.autoFillImages,
+        },
       });
-
-      updateJob(tempId, {
-        statusText: 'اكتمل المنيو بنسبة 100%',
-        progressPct: 100,
-      });
-
-      await syncFromServer();
-      await loadDemosRegistry();
-
-      dismissJob(tempId);
-      setNewlyCreatedRid(publishResult.rid);
-      logActivity(
-        session.phone || session.email || 'الإدارة',
-        chosenMode === 'url' ? 'إنشاء منيو ديمو من رابط' : 'إنشاء منيو ديمو من الصور',
-        `${publishResult.restaurantName} (${publishResult.catsCount} أقسام، ${publishResult.itemsCount} صنف)`,
-        'partner'
-      );
-      onRefresh();
-      showToast(`تمت إضافة "${publishResult.restaurantName}" بنجاح`);
+      createdJob = createRes.job;
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'تعذر إنشاء المنيو';
-      updateJob(tempId, {
+      setAddModalError(err instanceof Error ? err.message : 'تعذر بدء إنشاء المنيو');
+      setIsSubmittingModal(false);
+      return;
+    }
+
+    setIsSubmittingModal(false);
+    setAddModalOpen(false);
+
+    if (chosenMode === 'images') {
+      localUploadingIdsRef.current.add(createdJob.id);
+    }
+
+    upsertJob({
+      ...createdJob,
+      ...(chosenMode === 'images' && snapshotImages[0]?.previewUrl
+        ? { previewUrl: snapshotImages[0].previewUrl }
+        : {}),
+    });
+
+    try {
+      if (chosenMode === 'images') {
+        for (let idx = 0; idx < snapshotImages.length; idx += UPLOAD_CHUNK_SIZE) {
+          const chunk = snapshotImages.slice(idx, idx + UPLOAD_CHUNK_SIZE).map((img) => ({
+            dataBase64: img.dataBase64,
+            mimeType: img.mimeType,
+            name: img.name,
+          }));
+
+          let chunkRes;
+          try {
+            chunkRes = await uploadMenuImportJobChunkApi(createdJob.id, chunk);
+          } catch {
+            // Brief automatic retry for any transient connection hiccup
+            await new Promise((r) => setTimeout(r, 600));
+            chunkRes = await uploadMenuImportJobChunkApi(createdJob.id, chunk);
+          }
+
+          upsertJob({
+            ...chunkRes.job,
+            previewUrl: chunkRes.job.previewUrl || snapshotImages[0]?.previewUrl,
+          });
+        }
+        localUploadingIdsRef.current.delete(createdJob.id);
+      }
+
+      const startRes = await startMenuImportJobApi(createdJob.id);
+      upsertJob({
+        ...startRes.job,
+        ...(chosenMode === 'images' && !startRes.job.previewUrl && snapshotImages[0]?.previewUrl
+          ? { previewUrl: snapshotImages[0].previewUrl }
+          : {}),
+      });
+      showToast(
+        chosenMode === 'images'
+          ? 'تم رفع الصور بنجاح — يمكنك المغادرة أو تحديث الصفحة الآن وسيستمر إنشاء المنيو تلقائياً'
+          : 'بدأ سحب المنيو في الخلفية — يمكنك المغادرة أو تحديث الصفحة الآن'
+      );
+    } catch (err: unknown) {
+      localUploadingIdsRef.current.delete(createdJob.id);
+      const msg = err instanceof Error ? err.message : 'تعذر رفع الصور أو بدء المعالجة';
+      void dismissMenuImportJobApi(createdJob.id).catch(() => {});
+      upsertJob({
+        ...createdJob,
+        status: 'error',
+        canLeavePage: false,
         statusText: 'تعذر إكمال إضافة المنيو',
         progressPct: 100,
         error: msg,
+        ...(chosenMode === 'images' && snapshotImages[0]?.previewUrl
+          ? { previewUrl: snapshotImages[0].previewUrl }
+          : {}),
       });
     }
   };
@@ -1379,14 +1149,19 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
                       type="submit"
                       className="btn p mp-act-submit"
                       disabled={
+                        isSubmittingModal ||
                         !sourceChoice ||
                         cleanSlugLive.length < 3 ||
                         (sourceChoice === 'images' && attachedImages.length === 0) ||
                         (sourceChoice === 'url' && !menuUrlInput.trim())
                       }
                     >
-                      <Plus size={15} />
-                      <span>إضافة المنيو</span>
+                      {isSubmittingModal ? (
+                        <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Plus size={15} />
+                      )}
+                      <span>{isSubmittingModal ? 'جارٍ البدء...' : 'إضافة المنيو'}</span>
                     </button>
                   </div>
                 </form>
@@ -2176,73 +1951,108 @@ export const AdminMenuImporterSection: React.FC<AdminMenuImporterSectionProps> =
 
       {/* Registry List */}
       <div className="mp-mi-registry-list">
-        {/* Top Active Jobs with Menu Completion Progress Bar */}
-        {pendingJobs.map((job) => (
-          <div
-            key={job.tempId}
-            className={`mp-mi-job-card${job.error ? ' is-error' : ''}`}
-          >
-            <div className="mp-mi-job-main">
-              <div className="mp-mi-card-avatar">
-                {job.previewUrl ? (
-                  <img src={job.previewUrl} alt={job.title} />
-                ) : job.sourceType === 'url' ? (
-                  <Globe size={20} style={{ color: 'var(--brand)' }} />
-                ) : (
-                  <Store size={20} style={{ color: 'var(--brand)' }} />
-                )}
-              </div>
+        {/* Top Active Jobs with Upload Status, Safe-to-Leave Indicator & Server Background Progress */}
+        {pendingJobs.map((job) => {
+          const isStaleUpload =
+            job.status === 'uploading' && !localUploadingIdsRef.current.has(job.id);
+          const canDismiss = Boolean(job.error) || isStaleUpload;
+          const isReadyToLeave =
+            !job.error && !isStaleUpload && (job.canLeavePage || job.status === 'processing');
 
-              <div className="mp-mi-job-info">
-                <div className="mp-mi-job-head">
-                  {job.error ? (
-                    <AlertCircle size={15} style={{ color: '#ef4444', flexShrink: 0 }} />
+          return (
+            <div
+              key={job.id}
+              className={`mp-mi-job-card${job.error || isStaleUpload ? ' is-error' : ''}`}
+            >
+              <div className="mp-mi-job-main">
+                <div className="mp-mi-card-avatar">
+                  {job.previewUrl ? (
+                    <img src={job.previewUrl} alt={job.title} />
+                  ) : job.sourceType === 'url' ? (
+                    <Globe size={20} style={{ color: 'var(--brand)' }} />
                   ) : (
-                    <Loader2
-                      size={15}
-                      style={{
-                        color: 'var(--brand-ink, var(--brand))',
-                        animation: 'spin 1s linear infinite',
-                        flexShrink: 0,
-                      }}
-                    />
+                    <Store size={20} style={{ color: 'var(--brand)' }} />
                   )}
-                  <span className="mp-mi-card-title">{job.title}</span>
-                  <span className="mp-mi-slug-pill" dir="ltr">
-                    /{job.slug}
-                  </span>
                 </div>
 
-                {!job.error ? (
-                  <>
-                    <div className="mp-mi-progress-track">
-                      <div
-                        className="mp-mi-progress-fill"
-                        style={{ width: `${Math.min(100, Math.max(4, job.progressPct))}%` }}
+                <div className="mp-mi-job-info">
+                  <div className="mp-mi-job-head">
+                    {job.error || isStaleUpload ? (
+                      <AlertCircle size={15} style={{ color: '#ef4444', flexShrink: 0 }} />
+                    ) : (
+                      <Loader2
+                        size={15}
+                        style={{
+                          color: 'var(--brand-ink, var(--brand))',
+                          animation: 'spin 1s linear infinite',
+                          flexShrink: 0,
+                        }}
                       />
-                    </div>
-                    <div className="mp-mi-job-meta">
-                      <span>{job.statusText}</span>
-                      <strong className="mp-mi-job-pct">{job.progressPct}%</strong>
-                    </div>
-                  </>
-                ) : (
-                  <div className="mp-mi-job-err">{job.error}</div>
-                )}
-              </div>
-            </div>
+                    )}
+                    <span className="mp-mi-card-title">{job.title}</span>
+                    <span className="mp-mi-slug-pill" dir="ltr">
+                      /{job.slug}
+                    </span>
+                    {isReadyToLeave && (
+                      <span className="mp-mi-job-leave-badge">
+                        <CheckCircle2 size={12} />
+                        <span>يمكنك المغادرة الآن</span>
+                      </span>
+                    )}
+                    {job.status === 'uploading' && !isStaleUpload && (
+                      <span className="mp-mi-job-uploading-badge">
+                        <span>جارٍ رفع الصور...</span>
+                      </span>
+                    )}
+                  </div>
 
-            {job.error && (
-              <button
-                type="button"
-                className="btn s mp-mi-btn"
-                onClick={() => dismissJob(job.tempId)}
-              >
-                إغلاق
-              </button>
-            )}
-          </div>
-        ))}
+                  {!job.error && !isStaleUpload ? (
+                    <>
+                      <div className="mp-mi-progress-track">
+                        <div
+                          className="mp-mi-progress-fill"
+                          style={{ width: `${Math.min(100, Math.max(4, job.progressPct))}%` }}
+                        />
+                      </div>
+                      <div className="mp-mi-job-meta">
+                        <span>{job.statusText}</span>
+                        <strong className="mp-mi-job-pct">{job.progressPct}%</strong>
+                      </div>
+                      {isReadyToLeave ? (
+                        <div className="mp-mi-job-leave-note">
+                          <CheckCircle2 size={13} style={{ flexShrink: 0 }} />
+                          <span>
+                            {job.sourceType === 'images'
+                              ? `تم رفع ${job.uploadedCount > 0 ? `(${job.uploadedCount} من ${job.totalImages || job.uploadedCount}) ` : ''}الصور بنجاح — يمكنك إغلاق الصفحة أو تحديثها أو الانتقال لأي قسم، وسيكتمل إنشاء المنيو تلقائياً.`
+                              : 'المعالجة مستمرة على الخادم — يمكنك إغلاق الصفحة أو تحديثها الآن، وسيكتمل إنشاء المنيو تلقائياً.'}
+                          </span>
+                        </div>
+                      ) : job.status === 'uploading' ? (
+                        <div className="mp-mi-job-upload-note">
+                          يرجى الانتظار بضع ثوانٍ حتى يكتمل رفع الصور للخادم قبل مغادرة الصفحة.
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="mp-mi-job-err">
+                      {job.error || 'توقف رفع الصور قبل اكتماله بسبب تحديث الصفحة — يمكنك الإلغاء وإعادة المحاولة.'}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {canDismiss && (
+                <button
+                  type="button"
+                  className="btn s mp-mi-btn"
+                  onClick={() => dismissJob(job.id)}
+                >
+                  {isStaleUpload ? 'إلغاء' : 'إغلاق'}
+                </button>
+              )}
+            </div>
+          );
+        })}
 
         {/* Empty State */}
         {!demosLoading && pendingJobs.length === 0 && filteredDemos.length === 0 && (

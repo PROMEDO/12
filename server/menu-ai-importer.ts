@@ -421,6 +421,7 @@ export async function extractMenuFromImagesWithGemini(params: {
   extraNotes?: string;
   generateMissingDescriptions?: boolean;
   detectImages?: boolean;
+  allowEmptyCategories?: boolean;
 }): Promise<ExtractedMenuResult> {
   const images = Array.isArray(params.images) ? params.images : [];
   if (images.length === 0) {
@@ -499,16 +500,17 @@ Rules:
   try {
     return await executeWithGeminiRotation(
       async (ai) => {
-        const response = await withRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: {
-              parts: [...imageParts, { text: userPrompt }],
-            },
-            config: {
-              systemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-              responseMimeType: 'application/json',
+        const response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: {
+                parts: [...imageParts, { text: userPrompt }],
+              },
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
                 properties: {
@@ -625,7 +627,7 @@ Rules:
           images.length,
           detectImages
         );
-        if (sanitized.categories.length === 0) {
+        if (sanitized.categories.length === 0 && !params.allowEmptyCategories) {
           throw new MenuImporterError(
             'لم يتم العثور على أقسام أو أصناف واضحة داخل الصور المرفقة. يرجى التأكد من وضوح النص والأسعار.',
             422
@@ -1017,7 +1019,7 @@ Rules:
             contents: userPrompt,
             config: {
               systemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,

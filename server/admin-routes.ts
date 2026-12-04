@@ -43,6 +43,10 @@ import {
   MenuImporterError,
   type InputMenuImage,
 } from './menu-ai-importer.ts';
+import {
+  registerMenuImportJobRoutes,
+  type ExecutePublishMenuFn,
+} from './menu-import-jobs.ts';
 import { autoFillMissingImagesBatch } from './image-search.ts';
 import {
   deleteTelegramUserByPhone,
@@ -2999,98 +3003,102 @@ export function createAdminRouter(): Router {
     }
   );
 
-  router.post(
-    '/api/admin/menu-importer/publish',
-    requireAdminOrStaff('canCreatePartner'),
-    async (req: Request, res: Response) => {
-      res.setHeader('Cache-Control', 'no-store');
-      try {
-        const body = (req.body || {}) as Record<string, unknown>;
-        const mode: 'demo_support' | 'create_new' | 'existing' =
-          body.mode === 'existing'
-            ? 'existing'
-            : body.mode === 'create_new'
-            ? 'create_new'
-            : 'demo_support';
-        const rawCategories = Array.isArray(body.categories) ? body.categories : [];
+  const executePublishImportedMenu: ExecutePublishMenuFn = async (body, reqMeta) => {
+    try {
+      const mode: 'demo_support' | 'create_new' | 'existing' =
+        body.mode === 'existing'
+          ? 'existing'
+          : body.mode === 'create_new'
+          ? 'create_new'
+          : 'demo_support';
+      const rawCategories = Array.isArray(body.categories) ? body.categories : [];
 
-        if (rawCategories.length === 0) {
-          return res.status(400).json({
+      if (rawCategories.length === 0) {
+        return {
+          statusCode: 400,
+          body: {
             success: false,
             error: 'يرجى إضافة قسم واحد وصنف واحد على الأقل قبل اعتماد المنيو.',
-          });
-        }
+          },
+        };
+      }
 
-        const sanitizedCats = sanitizeImporterCategories(rawCategories);
+      const sanitizedCats = sanitizeImporterCategories(rawCategories);
 
-        if (sanitizedCats.length === 0) {
-          return res.status(400).json({
+      if (sanitizedCats.length === 0) {
+        return {
+          statusCode: 400,
+          body: {
             success: false,
             error: 'يجب أن يحتوي المنيو على قسم واحد وصنف واحد على الأقل باسم صالح.',
-          });
-        }
+          },
+        };
+      }
 
-        const rawDemoOpts =
-          body.demoOptions && typeof body.demoOptions === 'object' && !Array.isArray(body.demoOptions)
-            ? (body.demoOptions as Record<string, unknown>)
-            : {};
+      const rawDemoOpts =
+        body.demoOptions && typeof body.demoOptions === 'object' && !Array.isArray(body.demoOptions)
+          ? (body.demoOptions as Record<string, unknown>)
+          : {};
 
-        if (rawDemoOpts.randomItemDiscount === true && (mode === 'demo_support' || mode === 'create_new')) {
-          const allItems = sanitizedCats.flatMap((c) => c.items);
-          let itemCounter = 0;
-          const pctPool = [20, 25, 30, 15];
-          for (const it of allItems) {
-            itemCounter += 1;
-            if (it.price > 0 && it.beforePrice === 0 && itemCounter % 2 === 1) {
-              const pct = pctPool[itemCounter % pctPool.length];
-              const rawBefore = it.price * (1 + pct / 100);
-              let roundedBefore: number;
-              if (it.price >= 1000) {
-                roundedBefore = Math.ceil(rawBefore / 250) * 250;
-              } else if (it.price >= 100) {
-                roundedBefore = Math.ceil(rawBefore / 5) * 5;
-              } else {
-                roundedBefore = Math.round(rawBefore * 100) / 100;
-              }
-              if (roundedBefore > it.price) {
-                it.beforePrice = roundedBefore;
-              }
+      if (rawDemoOpts.randomItemDiscount === true && (mode === 'demo_support' || mode === 'create_new')) {
+        const allItems = sanitizedCats.flatMap((c) => c.items);
+        let itemCounter = 0;
+        const pctPool = [20, 25, 30, 15];
+        for (const it of allItems) {
+          itemCounter += 1;
+          if (it.price > 0 && it.beforePrice === 0 && itemCounter % 2 === 1) {
+            const pct = pctPool[itemCounter % pctPool.length];
+            const rawBefore = it.price * (1 + pct / 100);
+            let roundedBefore: number;
+            if (it.price >= 1000) {
+              roundedBefore = Math.ceil(rawBefore / 250) * 250;
+            } else if (it.price >= 100) {
+              roundedBefore = Math.ceil(rawBefore / 5) * 5;
+            } else {
+              roundedBefore = Math.round(rawBefore * 100) / 100;
+            }
+            if (roundedBefore > it.price) {
+              it.beforePrice = roundedBefore;
             }
           }
         }
+      }
 
-        const putMap: Record<string, unknown> = {};
-        const delKeys: string[] = [];
-        const todayDate = todayIsoDate();
+      const putMap: Record<string, unknown> = {};
+      const delKeys: string[] = [];
+      const todayDate = todayIsoDate();
 
-        const cleanLogo = sanitizeMediaValue(body.logo);
-        const rawCoverList = Array.isArray(body.coverImages) ? body.coverImages : [];
-        const cleanCoverSingle = sanitizeMediaValue(body.coverImage);
-        const cleanCoverImages = Array.from(
-          new Set(
-            [...rawCoverList.map((u) => sanitizeMediaValue(u)), cleanCoverSingle].filter(Boolean)
-          )
-        ).slice(0, 5);
-        const aboutText = String(body.aboutText || '').trim().slice(0, 600);
-        const cuisineTags = Array.isArray(body.cuisineTags)
-          ? body.cuisineTags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 8)
-          : [];
-        const prepTime = String(body.prepTime || '').trim().slice(0, 60);
-        const deliveryTime = String(body.deliveryTime || '').trim().slice(0, 60);
-        const taxNote = String(body.taxNote || '').trim().slice(0, 180);
-        const cleanSocial = sanitizeSocialInput(body.social);
-        const viewOnlyMode = body.viewOnlyMode === true;
+      const cleanLogo = sanitizeMediaValue(body.logo);
+      const rawCoverList = Array.isArray(body.coverImages) ? body.coverImages : [];
+      const cleanCoverSingle = sanitizeMediaValue(body.coverImage);
+      const cleanCoverImages = Array.from(
+        new Set(
+          [...rawCoverList.map((u) => sanitizeMediaValue(u)), cleanCoverSingle].filter(Boolean)
+        )
+      ).slice(0, 5);
+      const aboutText = String(body.aboutText || '').trim().slice(0, 600);
+      const cuisineTags = Array.isArray(body.cuisineTags)
+        ? body.cuisineTags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 8)
+        : [];
+      const prepTime = String(body.prepTime || '').trim().slice(0, 60);
+      const deliveryTime = String(body.deliveryTime || '').trim().slice(0, 60);
+      const taxNote = String(body.taxNote || '').trim().slice(0, 180);
+      const cleanSocial = sanitizeSocialInput(body.social);
+      const viewOnlyMode = body.viewOnlyMode === true;
 
-        let targetRid = '';
-        let finalSlug = '';
-        let finalProjectName = '';
-        let startCatOrder = 0;
+      let targetRid = '';
+      let finalSlug = '';
+      let finalProjectName = '';
+      let startCatOrder = 0;
 
-        if (mode === 'demo_support' || mode === 'create_new') {
-          const projectName = String(body.projectName || body.restaurantName || '').trim();
-          if (!projectName) {
-            return res.status(400).json({ success: false, error: 'اسم المطعم أو المشروع مطلوب.' });
-          }
+      if (mode === 'demo_support' || mode === 'create_new') {
+        const projectName = String(body.projectName || body.restaurantName || '').trim();
+        if (!projectName) {
+          return {
+            statusCode: 400,
+            body: { success: false, error: 'اسم المطعم أو المشروع مطلوب.' },
+          };
+        }
 
           const isDemoMode = mode === 'demo_support';
           const [plansRes, restaurantsRes, subRules, siteRes] = await Promise.all([
@@ -3114,10 +3122,13 @@ export function createAdminRouter(): Router {
           const password = isDemoMode ? '' : String(body.password || '').trim();
 
           if (!isDemoMode && password && password.length < 8) {
-            return res.status(400).json({
-              success: false,
-              error: 'كلمة المرور يجب أن تكون 8 خانات على الأقل.',
-            });
+            return {
+              statusCode: 400,
+              body: {
+                success: false,
+                error: 'كلمة المرور يجب أن تكون 8 خانات على الأقل.',
+              },
+            };
           }
 
           const projectType = String(body.projectType || 'restaurant').trim() || 'restaurant';
@@ -3168,29 +3179,41 @@ export function createAdminRouter(): Router {
           const takenSlugs = collectTakenMenuSlugs(restaurantsRes.items);
           const requestedSlug = sanitizeSubdomainValue(String(body.slug || ''));
           if (body.requireSlug === true && (!requestedSlug || requestedSlug.length < 3)) {
-            return res.status(400).json({
-              success: false,
-              error: 'الرابط المختصر للمنيو إجباري ويجب أن يكون 3 أحرف إنجليزية أو أرقام على الأقل.',
-            });
+            return {
+              statusCode: 400,
+              body: {
+                success: false,
+                error: 'الرابط المختصر للمنيو إجباري ويجب أن يكون 3 أحرف إنجليزية أو أرقام على الأقل.',
+              },
+            };
           }
           if (requestedSlug) {
             if (requestedSlug.length < 3) {
-              return res.status(400).json({
-                success: false,
-                error: 'الرابط المختصر يجب أن يكون 3 أحرف إنجليزية أو أرقام على الأقل.',
-              });
+              return {
+                statusCode: 400,
+                body: {
+                  success: false,
+                  error: 'الرابط المختصر يجب أن يكون 3 أحرف إنجليزية أو أرقام على الأقل.',
+                },
+              };
             }
             if (SYSTEM_RESERVED_SUBDOMAINS.has(requestedSlug)) {
-              return res.status(400).json({
-                success: false,
-                error: 'هذا الرابط محجوز للنظام، يرجى اختيار رابط آخر.',
-              });
+              return {
+                statusCode: 400,
+                body: {
+                  success: false,
+                  error: 'هذا الرابط محجوز للنظام، يرجى اختيار رابط آخر.',
+                },
+              };
             }
             if (takenSlugs.has(requestedSlug)) {
-              return res.status(409).json({
-                success: false,
-                error: 'هذا الرابط مستخدم بالفعل لمطعم آخر، يرجى اختيار رابط مختلف.',
-              });
+              return {
+                statusCode: 409,
+                body: {
+                  success: false,
+                  error: 'هذا الرابط مستخدم بالفعل لمطعم آخر، يرجى اختيار رابط مختلف.',
+                },
+              };
             }
           }
 
@@ -3199,7 +3222,7 @@ export function createAdminRouter(): Router {
           finalProjectName = projectName;
           const expiry = addDaysFromDate(durationDays);
           const actorLabel =
-            req.authSession?.name || req.authSession?.phone || req.authSession?.email || 'مدير المنصة';
+            reqMeta.sessionName || reqMeta.sessionPhone || reqMeta.sessionEmail || 'مدير المنصة';
 
           const demoAddons: Record<string, unknown> = isDemoMode
             ? {
@@ -3395,7 +3418,10 @@ export function createAdminRouter(): Router {
         } else {
           const requestedRid = String(body.targetRid || '').trim();
           if (!isValidRecordId(requestedRid)) {
-            return res.status(400).json({ success: false, error: 'يرجى اختيار مطعم أو متجر صالح.' });
+            return {
+              statusCode: 400,
+              body: { success: false, error: 'يرجى اختيار مطعم أو متجر صالح.' },
+            };
           }
 
           const [restRes, catsRes, itemsRes] = await Promise.all([
@@ -3406,7 +3432,10 @@ export function createAdminRouter(): Router {
 
           const existingRest = restRes.items.find((r) => r.id === requestedRid) || restRes.items[0];
           if (!existingRest) {
-            return res.status(404).json({ success: false, error: 'لم يتم العثور على المطعم المحدد.' });
+            return {
+              statusCode: 404,
+              body: { success: false, error: 'لم يتم العثور على المطعم المحدد.' },
+            };
           }
 
           targetRid = requestedRid;
@@ -3494,40 +3523,75 @@ export function createAdminRouter(): Router {
 
         const dbGuard = await checkMysqlWriteReady();
         if (!dbGuard.ok) {
-          return res.status(dbGuard.status).json({ success: false, error: dbGuard.error });
+          return {
+            statusCode: dbGuard.status,
+            body: { success: false, error: dbGuard.error },
+          };
         }
         const applyRes = await applyChanges({ put: putMap, del: delKeys });
         if (dbGuard.configured && (!applyRes.persisted || getDatabaseAdapter().driver !== 'database')) {
           throw new Error(getLastMysqlError() || 'تعذر حفظ المنيو المستورد في قاعدة بيانات MySQL');
         }
 
-        await appendDbAuditLog(
-          req,
-          mode === 'demo_support'
-            ? 'إنشاء منيو ديمو تجريبي بالذكاء الاصطناعي'
-            : mode === 'create_new'
-            ? 'إنشاء منيو جديد بالذكاء الاصطناعي'
-            : 'استيراد أقسام وأصناف بالذكاء الاصطناعي',
-          `${finalProjectName} — ${sanitizedCats.length} أقسام و ${totalItems} صنف`,
-          'partner'
-        );
-
-        return res.status(201).json({
-          success: true,
-          mode,
-          rid: targetRid,
-          slug: finalSlug,
-          menuUrl: `/${finalSlug}`,
-          restaurantName: finalProjectName,
-          catsCount: sanitizedCats.length,
-          itemsCount: totalItems,
-          persisted: applyRes.persisted,
+        await recordChangeLog({
+          action:
+            mode === 'demo_support'
+              ? 'إنشاء منيو ديمو تجريبي بالذكاء الاصطناعي'
+              : mode === 'create_new'
+              ? 'إنشاء منيو جديد بالذكاء الاصطناعي'
+              : 'استيراد أقسام وأصناف بالذكاء الاصطناعي',
+          entityType: 'partner',
+          actor: reqMeta.sessionPhone || reqMeta.sessionEmail || reqMeta.sessionName || 'مدير المنصة',
+          details: `${finalProjectName} — ${sanitizedCats.length} أقسام و ${totalItems} صنف`,
+          ip: reqMeta.ip || undefined,
+          type: 'partner',
         });
+
+        return {
+          statusCode: 201,
+          body: {
+            success: true,
+            mode,
+            rid: targetRid,
+            slug: finalSlug,
+            menuUrl: `/${finalSlug}`,
+            restaurantName: finalProjectName,
+            catsCount: sanitizedCats.length,
+            itemsCount: totalItems,
+            persisted: applyRes.persisted,
+          },
+        };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'فشل في اعتماد ونشر المنيو';
-        return res.status(500).json({ success: false, error: msg });
+        return {
+          statusCode: 500,
+          body: { success: false, error: msg },
+        };
       }
+  };
+
+  router.post(
+    '/api/admin/menu-importer/publish',
+    requireAdminOrStaff('canCreatePartner'),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await executePublishImportedMenu(
+        (req.body || {}) as Record<string, unknown>,
+        {
+          sessionName: req.authSession?.name,
+          sessionPhone: req.authSession?.phone,
+          sessionEmail: req.authSession?.email,
+          ip: req.ip || req.socket?.remoteAddress || undefined,
+        }
+      );
+      return res.status(result.statusCode).json(result.body);
     }
+  );
+
+  registerMenuImportJobRoutes(
+    router,
+    requireAdminOrStaff('canCreatePartner'),
+    executePublishImportedMenu
   );
 
   router.get(
@@ -4776,6 +4840,426 @@ export function createAdminRouter(): Router {
       } catch (err: unknown) {
         console.error('[DELETE /api/admin/database/tables/rows] Error:', formatStoreError(err));
         return res.status(500).json({ success: false, error: 'تعذر حذف السجل' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Site Image Studio (استوديو صور الموقع — Unused Media Files)
+  // =========================================================================
+  type UnusedSiteImageSource = 'uploads' | 'aistudio' | 'db_media';
+
+  interface UnusedSiteImageDescriptor {
+    id: string;
+    source: UnusedSiteImageSource;
+    fileName: string;
+    relPath: string;
+    url: string;
+    sizeBytes: number;
+    modifiedAt: number;
+    folderLabel: string;
+    absPath?: string;
+    distAbsPath?: string;
+    mediaFileId?: string;
+  }
+
+  const IMAGE_EXT_REGEX = /\.(png|jpe?g|webp|gif|svg|avif|bmp)$/i;
+
+  const walkMediaDirWithStat = (
+    baseDir: string,
+    currentDir: string,
+    out: Array<{ absPath: string; relPosix: string; size: number; modifiedAt: number }>
+  ) => {
+    if (!fs.existsSync(currentDir)) return;
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const resolved = path.resolve(currentDir, entry.name);
+      if (!resolved.startsWith(baseDir + path.sep)) continue;
+      if (entry.isDirectory()) {
+        walkMediaDirWithStat(baseDir, resolved, out);
+      } else if (entry.isFile() && IMAGE_EXT_REGEX.test(entry.name)) {
+        const stat = fs.statSync(resolved);
+        const relPosix = path.relative(baseDir, resolved).split(path.sep).join('/');
+        out.push({
+          absPath: resolved,
+          relPosix,
+          size: stat.size,
+          modifiedAt: Math.round(stat.mtimeMs || stat.ctimeMs || 0),
+        });
+      }
+    }
+  };
+
+  const scanUnusedSiteImages = async () => {
+    const rootDir = process.cwd();
+    const allData = await readAll(true);
+
+    // Build reference corpus from active DB entities + static app code.
+    // Ignore historical logs/orders/media metadata, and omit restaurant.mediaLibrary
+    // so images only sitting in upload history (never placed on a profile, banner, category, or item)
+    // are accurately detected as unused.
+    const refChunks: string[] = [];
+    for (const [k, v] of Object.entries(allData)) {
+      if (v === null || v === undefined) continue;
+      if (
+        k.startsWith('media_files/') ||
+        k.startsWith('media_owners/') ||
+        k.startsWith('custom_font_files/') ||
+        k.startsWith('logs/') ||
+        k.startsWith('orders/')
+      ) {
+        continue;
+      }
+      if (k.startsWith('restaurants/') && typeof v === 'object' && !Array.isArray(v)) {
+        const restClone = { ...(v as Record<string, unknown>) };
+        delete restClone.mediaLibrary;
+        refChunks.push(JSON.stringify(restClone));
+        continue;
+      }
+      refChunks.push(JSON.stringify(v));
+    }
+    refChunks.push(collectStaticAppAssetReferences(rootDir));
+    const referenceCorpus = refChunks.join('\n');
+
+    const unused: UnusedSiteImageDescriptor[] = [];
+    let scannedFilesCount = 0;
+
+    // 1. public/uploads/**
+    const uploadsDir = path.resolve(rootDir, 'public', 'uploads');
+    const distUploadsDir = path.resolve(rootDir, 'dist', 'uploads');
+    const uploadFiles: Array<{ absPath: string; relPosix: string; size: number; modifiedAt: number }> = [];
+    walkMediaDirWithStat(uploadsDir, uploadsDir, uploadFiles);
+    const diskMediaIds = new Set<string>();
+
+    for (const file of uploadFiles) {
+      if (!file.absPath.startsWith(uploadsDir + path.sep)) continue;
+      scannedFilesCount += 1;
+
+      const mediaMatch = /^media\/([a-zA-Z0-9_-]+)\.[a-zA-Z0-9]+$/i.exec(file.relPosix);
+      if (mediaMatch) {
+        diskMediaIds.add(mediaMatch[1]);
+      }
+
+      const publicUrl = `/uploads/${file.relPosix}`;
+      const isReferenced =
+        referenceCorpus.includes(publicUrl) || referenceCorpus.includes(file.relPosix);
+      if (!isReferenced) {
+        const distCandidate = path.resolve(distUploadsDir, file.relPosix.split('/').join(path.sep));
+        const safeDistPath = distCandidate.startsWith(distUploadsDir + path.sep) ? distCandidate : undefined;
+        const folderSegment = file.relPosix.includes('/') ? file.relPosix.split('/')[0] : '';
+        unused.push({
+          id: `uploads:${file.relPosix}`,
+          source: 'uploads',
+          fileName: path.posix.basename(file.relPosix),
+          relPath: `uploads/${file.relPosix}`,
+          url: publicUrl,
+          sizeBytes: file.size,
+          modifiedAt: file.modifiedAt,
+          folderLabel: folderSegment ? `uploads/${folderSegment}` : 'uploads',
+          absPath: file.absPath,
+          distAbsPath: safeDistPath,
+          ...(mediaMatch ? { mediaFileId: mediaMatch[1] } : {}),
+        });
+      }
+    }
+
+    // 2. public/assets/aistudio/**
+    const aistudioDir = path.resolve(rootDir, 'public', 'assets', 'aistudio');
+    const distAistudioDir = path.resolve(rootDir, 'dist', 'assets', 'aistudio');
+    const aistudioFiles: Array<{ absPath: string; relPosix: string; size: number; modifiedAt: number }> = [];
+    walkMediaDirWithStat(aistudioDir, aistudioDir, aistudioFiles);
+
+    for (const file of aistudioFiles) {
+      if (!file.absPath.startsWith(aistudioDir + path.sep)) continue;
+      scannedFilesCount += 1;
+
+      if (!referenceCorpus.includes(file.relPosix)) {
+        const distCandidate = path.resolve(distAistudioDir, file.relPosix.split('/').join(path.sep));
+        const safeDistPath = distCandidate.startsWith(distAistudioDir + path.sep) ? distCandidate : undefined;
+        unused.push({
+          id: `aistudio:${file.relPosix}`,
+          source: 'aistudio',
+          fileName: path.posix.basename(file.relPosix),
+          relPath: `assets/aistudio/${file.relPosix}`,
+          url: `/assets/aistudio/${file.relPosix}`,
+          sizeBytes: file.size,
+          modifiedAt: file.modifiedAt,
+          folderLabel: 'assets/aistudio',
+          absPath: file.absPath,
+          distAbsPath: safeDistPath,
+        });
+      }
+    }
+
+    // 3. media_files/* stored in DB
+    for (const [key, val] of Object.entries(allData)) {
+      if (!key.startsWith('media_files/')) continue;
+      const fileId = key.slice('media_files/'.length);
+      if (!fileId || diskMediaIds.has(fileId)) continue;
+      scannedFilesCount += 1;
+
+      const publicUrl = `/api/media/file/${fileId}`;
+      const isReferenced = referenceCorpus.includes(publicUrl) || referenceCorpus.includes(fileId);
+      if (!isReferenced) {
+        const rec = (val && typeof val === 'object' ? val : {}) as {
+          ext?: string;
+          dataBase64?: string;
+          at?: number;
+        };
+        const ext = rec.ext === 'png' || rec.ext === 'webp' || rec.ext === 'gif' ? rec.ext : 'jpg';
+        const approxBytes =
+          typeof rec.dataBase64 === 'string' ? Math.floor((rec.dataBase64.length * 3) / 4) : 0;
+        unused.push({
+          id: `db_media:${fileId}`,
+          source: 'db_media',
+          fileName: `${fileId}.${ext}`,
+          relPath: `media_files/${fileId}`,
+          url: publicUrl,
+          sizeBytes: approxBytes,
+          modifiedAt: Number(rec.at || 0),
+          folderLabel: 'قاعدة البيانات',
+          mediaFileId: fileId,
+        });
+      }
+    }
+
+    unused.sort((a, b) => (b.modifiedAt - a.modifiedAt) || a.fileName.localeCompare(b.fileName));
+    const totalBytes = unused.reduce((acc, item) => acc + (Number(item.sizeBytes) || 0), 0);
+
+    return {
+      allData,
+      rootDir,
+      uploadsDir,
+      aistudioDir,
+      scannedFilesCount,
+      totalUnused: unused.length,
+      totalBytes,
+      images: unused,
+    };
+  };
+
+  const cleanupRestaurantMediaLibraryRefs = async (
+    allData: Record<string, unknown>,
+    deletedUrls: Set<string>
+  ) => {
+    if (deletedUrls.size === 0) return;
+    const updates: Array<Promise<unknown>> = [];
+    for (const [k, v] of Object.entries(allData)) {
+      if (!k.startsWith('restaurants/') || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const restRec = v as Record<string, unknown>;
+      if (!Array.isArray(restRec.mediaLibrary) || restRec.mediaLibrary.length === 0) continue;
+      const nextMediaLib = restRec.mediaLibrary.filter((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const entryUrl = String((entry as { url?: unknown }).url || '').trim();
+        return entryUrl.length > 0 && !deletedUrls.has(entryUrl);
+      });
+      if (nextMediaLib.length !== restRec.mediaLibrary.length) {
+        updates.push(
+          upsertRecordInStore(k, {
+            ...restRec,
+            mediaLibrary: nextMediaLib,
+          }).catch(() => {})
+        );
+      }
+    }
+    if (updates.length > 0) {
+      await Promise.all(updates);
+    }
+  };
+
+  const deleteVerifiedUnusedItems = async (
+    items: UnusedSiteImageDescriptor[],
+    ctx: { allData: Record<string, unknown>; uploadsDir: string; aistudioDir: string }
+  ) => {
+    let deletedCount = 0;
+    let reclaimedBytes = 0;
+    const deletedUrls = new Set<string>();
+    const mediaIds = new Set<string>();
+
+    for (const item of items) {
+      let removedThisItem = false;
+
+      if (item.source === 'uploads' && item.absPath) {
+        const resolved = path.resolve(item.absPath);
+        if (resolved.startsWith(ctx.uploadsDir + path.sep) && fs.existsSync(resolved)) {
+          fs.unlinkSync(resolved);
+          removedThisItem = true;
+        }
+        if (item.distAbsPath && fs.existsSync(item.distAbsPath)) {
+          try {
+            fs.unlinkSync(item.distAbsPath);
+          } catch {
+            // ignore dist copy failure
+          }
+        }
+        if (item.mediaFileId) {
+          mediaIds.add(item.mediaFileId);
+        }
+      } else if (item.source === 'aistudio' && item.absPath) {
+        const resolved = path.resolve(item.absPath);
+        if (resolved.startsWith(ctx.aistudioDir + path.sep) && fs.existsSync(resolved)) {
+          fs.unlinkSync(resolved);
+          removedThisItem = true;
+        }
+        if (item.distAbsPath && fs.existsSync(item.distAbsPath)) {
+          try {
+            fs.unlinkSync(item.distAbsPath);
+          } catch {
+            // ignore dist copy failure
+          }
+        }
+      } else if (item.source === 'db_media' && item.mediaFileId) {
+        mediaIds.add(item.mediaFileId);
+        removedThisItem = true;
+      }
+
+      if (removedThisItem) {
+        deletedCount += 1;
+        reclaimedBytes += Number(item.sizeBytes) || 0;
+        deletedUrls.add(item.url);
+      }
+    }
+
+    removeEmptySubdirs(ctx.uploadsDir, ctx.uploadsDir);
+
+    if (mediaIds.size > 0) {
+      await Promise.all(
+        [...mediaIds].flatMap((fid) => [
+          deleteInternalStoreItem(`media_files/${fid}`).catch(() => {}),
+          deleteInternalStoreItem(`media_owners/${fid}`).catch(() => {}),
+        ])
+      );
+    }
+
+    await cleanupRestaurantMediaLibraryRefs(ctx.allData, deletedUrls);
+
+    return { deletedCount, reclaimedBytes, deletedUrls };
+  };
+
+  router.get(
+    '/api/admin/database/unused-images',
+    requireAdminOrStaff(),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!assertPlatformOwnerAdmin(req, res)) return;
+      try {
+        const scan = await scanUnusedSiteImages();
+        const safeImages = scan.images.map(
+          ({ absPath: _abs, distAbsPath: _distAbs, mediaFileId: _mid, ...pub }) => pub
+        );
+        return res.json({
+          success: true,
+          scannedFilesCount: scan.scannedFilesCount,
+          totalUnused: scan.totalUnused,
+          totalBytes: scan.totalBytes,
+          images: safeImages,
+        });
+      } catch (err: unknown) {
+        console.error('[GET /api/admin/database/unused-images] Error:', formatStoreError(err));
+        return res.status(500).json({
+          success: false,
+          error: 'تعذر فحص صور الموقع غير المستخدمة حالياً.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/api/admin/database/unused-images/delete',
+    requireAdminOrStaff(),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!assertPlatformOwnerAdmin(req, res)) return;
+      try {
+        const targetId = String((req.body as { id?: unknown } | undefined)?.id || '').trim();
+        if (!targetId) {
+          return res.status(400).json({ success: false, error: 'معرف الصورة مطلوب.' });
+        }
+
+        const scan = await scanUnusedSiteImages();
+        const matched = scan.images.find((img) => img.id === targetId);
+        if (!matched) {
+          return res.status(404).json({
+            success: false,
+            error: 'الصورة غير موجودة أو أصبحت مستخدمة في أحد المنيوهات ولا يمكن حذفها.',
+          });
+        }
+
+        const result = await deleteVerifiedUnusedItems([matched], scan);
+        await appendDbAuditLog(
+          req,
+          'حذف صورة غير مستخدمة من الاستوديو',
+          matched.relPath,
+          'system'
+        );
+
+        return res.json({
+          success: true,
+          deletedId: matched.id,
+          deletedCount: result.deletedCount,
+          reclaimedBytes: result.reclaimedBytes,
+        });
+      } catch (err: unknown) {
+        console.error('[POST /api/admin/database/unused-images/delete] Error:', formatStoreError(err));
+        return res.status(500).json({
+          success: false,
+          error: 'تعذر حذف الصورة المحددة.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/api/admin/database/unused-images/delete-all',
+    requireAdminOrStaff(),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!assertPlatformOwnerAdmin(req, res)) return;
+      try {
+        const body = (req.body || {}) as { confirm?: unknown; ids?: unknown };
+        if (body.confirm !== true) {
+          return res.status(400).json({
+            success: false,
+            error: 'يتطلب حذف جميع الصور غير المستخدمة تأكيداً صريحاً.',
+          });
+        }
+
+        const scan = await scanUnusedSiteImages();
+        const requestedIds = Array.isArray(body.ids)
+          ? new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))
+          : null;
+
+        const targets = requestedIds
+          ? scan.images.filter((img) => requestedIds.has(img.id))
+          : scan.images;
+
+        if (targets.length === 0) {
+          return res.json({
+            success: true,
+            deletedCount: 0,
+            reclaimedBytes: 0,
+          });
+        }
+
+        const result = await deleteVerifiedUnusedItems(targets, scan);
+        await appendDbAuditLog(
+          req,
+          'حذف جميع الصور غير المستخدمة من الاستوديو',
+          `تم حذف ${result.deletedCount} صورة (${(result.reclaimedBytes / 1024).toFixed(1)} KB)`,
+          'system'
+        );
+
+        return res.json({
+          success: true,
+          deletedCount: result.deletedCount,
+          reclaimedBytes: result.reclaimedBytes,
+        });
+      } catch (err: unknown) {
+        console.error('[POST /api/admin/database/unused-images/delete-all] Error:', formatStoreError(err));
+        return res.status(500).json({
+          success: false,
+          error: 'تعذر حذف الصور غير المستخدمة.',
+        });
       }
     }
   );

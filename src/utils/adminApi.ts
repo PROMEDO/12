@@ -154,6 +154,14 @@ async function parseApiJson<T>(res: Response): Promise<T> {
     error?: string;
   };
   if (!res.ok || data.success === false) {
+    if (!data.error) {
+      if (res.status === 504 || res.status === 502) {
+        throw new Error('انتهت مهلة انتظار البوابة مؤقتاً — تأكد من حالة المعالجة في القائمة أو أعد المحاولة.');
+      }
+      if (res.status === 413) {
+        throw new Error('حجم البيانات المرسلة كبير جداً دفعة واحدة.');
+      }
+    }
     throw new Error(data.error || `فشل الطلب برمز (${res.status})`);
   }
   return data;
@@ -1029,6 +1037,118 @@ export async function updateDemoMenuSlugApi(
 }
 
 // ============================================================================
+// BACKGROUND MENU IMPORT JOBS API (/api/admin/menu-importer/jobs*)
+// ============================================================================
+
+export type BackgroundImportJobStatus = 'uploading' | 'processing' | 'completed' | 'error';
+
+export interface BackgroundImportJob {
+  id: string;
+  title: string;
+  slug: string;
+  sourceType: 'images' | 'url';
+  status: BackgroundImportJobStatus;
+  canLeavePage: boolean;
+  previewUrl?: string;
+  statusText: string;
+  progressPct: number;
+  uploadedCount: number;
+  totalImages: number;
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+  result?: {
+    rid: string;
+    slug: string;
+    menuUrl: string;
+    restaurantName: string;
+    catsCount: number;
+    itemsCount: number;
+  };
+}
+
+export async function fetchMenuImportJobsApi(): Promise<{
+  success: boolean;
+  jobs: BackgroundImportJob[];
+}> {
+  const res = await fetch('/api/admin/menu-importer/jobs', {
+    method: 'GET',
+    headers: getAuthHeaders(),
+    credentials: 'include',
+    cache: 'no-store',
+  });
+  return parseApiJson(res);
+}
+
+export async function createMenuImportJobApi(payload: {
+  sourceType: 'images' | 'url';
+  slug: string;
+  url?: string;
+  restaurantNameHint?: string;
+  totalImages?: number;
+  planId?: string;
+  planName?: string;
+  durationDays?: number;
+  demoOptions?: Record<string, boolean>;
+}): Promise<{
+  success: boolean;
+  job: BackgroundImportJob;
+}> {
+  const res = await fetch('/api/admin/menu-importer/jobs', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    cache: 'no-store',
+    body: JSON.stringify(payload),
+  });
+  return parseApiJson(res);
+}
+
+export async function uploadMenuImportJobChunkApi(
+  jobId: string,
+  images: Array<{ dataBase64: string; mimeType: string; name?: string }>
+): Promise<{
+  success: boolean;
+  job: BackgroundImportJob;
+}> {
+  const res = await fetch(`/api/admin/menu-importer/jobs/${encodeURIComponent(jobId)}/chunk`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    cache: 'no-store',
+    body: JSON.stringify({ images }),
+  });
+  return parseApiJson(res);
+}
+
+export async function startMenuImportJobApi(jobId: string): Promise<{
+  success: boolean;
+  job: BackgroundImportJob;
+}> {
+  const res = await fetch(`/api/admin/menu-importer/jobs/${encodeURIComponent(jobId)}/start`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    cache: 'no-store',
+    body: JSON.stringify({}),
+  });
+  return parseApiJson(res);
+}
+
+export async function dismissMenuImportJobApi(jobId: string): Promise<{
+  success: boolean;
+  deleted: boolean;
+}> {
+  const res = await fetch(`/api/admin/menu-importer/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders(),
+    credentials: 'include',
+    cache: 'no-store',
+  });
+  return parseApiJson(res);
+}
+
+// ============================================================================
 // PLATFORM OWNER DATABASE MONITORING & TABLE EDITOR API (/api/admin/database/*)
 // ============================================================================
 
@@ -1179,11 +1299,65 @@ export async function deleteAdminDatabaseTableRowApi(
   return parseApiJson(res);
 }
 
+export interface UnusedSiteImageItem {
+  id: string;
+  source: 'uploads' | 'aistudio' | 'db_media';
+  fileName: string;
+  relPath: string;
+  url: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  folderLabel: string;
+}
 
+export interface UnusedSiteImagesResponse {
+  success: boolean;
+  scannedFilesCount: number;
+  totalUnused: number;
+  totalBytes: number;
+  images: UnusedSiteImageItem[];
+}
 
+export async function fetchUnusedSiteImagesApi(): Promise<UnusedSiteImagesResponse> {
+  const res = await fetch('/api/admin/database/unused-images', {
+    method: 'GET',
+    headers: getAuthHeaders(),
+    credentials: 'include',
+    cache: 'no-store',
+  });
+  return parseApiJson(res);
+}
 
+export async function deleteUnusedSiteImageApi(id: string): Promise<{
+  success: boolean;
+  deletedId: string;
+  deletedCount: number;
+  reclaimedBytes: number;
+}> {
+  const res = await fetch('/api/admin/database/unused-images/delete', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    cache: 'no-store',
+    body: JSON.stringify({ id }),
+  });
+  return parseApiJson(res);
+}
 
-
-
-
-
+export async function deleteAllUnusedSiteImagesApi(ids?: string[]): Promise<{
+  success: boolean;
+  deletedCount: number;
+  reclaimedBytes: number;
+}> {
+  const res = await fetch('/api/admin/database/unused-images/delete-all', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    cache: 'no-store',
+    body: JSON.stringify({
+      confirm: true,
+      ...(Array.isArray(ids) && ids.length > 0 ? { ids } : {}),
+    }),
+  });
+  return parseApiJson(res);
+}
